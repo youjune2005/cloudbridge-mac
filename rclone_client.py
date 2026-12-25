@@ -10,12 +10,13 @@ import httpx
 
 
 def _find_rclone() -> str:
-    found = shutil.which("rclone")
-    if found:
-        return found
+    # S-06: PATH 하이재킹 방어를 위해 신뢰된 고정 설치 경로 우선 탐색
     for candidate in ("/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
+    found = shutil.which("rclone")
+    if found and os.path.isabs(found) and not found.startswith(("/tmp/", "/private/tmp/")):
+        return found
     raise FileNotFoundError(
         "rclone 실행 파일을 찾을 수 없습니다. 'brew install rclone'으로 설치해 주세요."
     )
@@ -54,20 +55,21 @@ class RcloneClient:
         )
 
     def start(self) -> None:
+        # S-01: 자격증명을 CLI 인자 대신 환경변수로 전달해 ps 노출 차단
         cmd = [
             self.rclone_bin,
             "rcd",
             "--rc-addr",
             f"127.0.0.1:{self.port}",
-            "--rc-user",
-            self.user,
-            "--rc-pass",
-            self.password,
             "--transfers",
             "4",
         ]
+        env = os.environ.copy()
+        env["RCLONE_RC_USER"] = self.user
+        env["RCLONE_RC_PASS"] = self.password
         self._proc = subprocess.Popen(
             cmd,
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -80,6 +82,7 @@ class RcloneClient:
                     return
             except httpx.RequestError:
                 time.sleep(0.2)
+        self.shutdown()
         raise RuntimeError("rclone rcd 데몬 시작에 실패했습니다.")
 
     def shutdown(self) -> None:
@@ -197,3 +200,35 @@ class RcloneClient:
 
     def stats(self) -> dict[str, Any]:
         return self.call("/core/stats")
+
+    def config_create(
+        self,
+        name: str,
+        remote_type: str,
+        parameters: dict[str, Any],
+        opt: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "/config/create",
+            {
+                "name": name,
+                "type": remote_type,
+                "parameters": parameters,
+                "opt": opt or {},
+            },
+        )
+
+    def config_update(
+        self,
+        name: str,
+        parameters: dict[str, Any],
+        opt: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return self.call(
+            "/config/update",
+            {
+                "name": name,
+                "parameters": parameters,
+                "opt": opt or {},
+            },
+        )

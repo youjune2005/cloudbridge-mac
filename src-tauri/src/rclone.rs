@@ -10,17 +10,22 @@ use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 
 pub fn find_rclone() -> Result<String, String> {
+    // S-06: PATH 하이재킹 방어를 위해 신뢰된 macOS 고정 설치 경로를 최우선 탐색
+    for candidate in ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"] {
+        if Path::new(candidate).is_file() {
+            return Ok(candidate.to_string());
+        }
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            // 상대 경로(.) 또는 공용 임시 디렉터리(/tmp) 제외
+            if !dir.is_absolute() || dir.starts_with("/tmp") || dir.starts_with("/private/tmp") {
+                continue;
+            }
             let candidate = dir.join("rclone");
             if candidate.is_file() {
                 return Ok(candidate.to_string_lossy().to_string());
             }
-        }
-    }
-    for candidate in ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"] {
-        if Path::new(candidate).is_file() {
-            return Ok(candidate.to_string());
         }
     }
     Err("rclone 실행 파일을 찾을 수 없습니다. 'brew install rclone'으로 설치해 주세요.".to_string())
@@ -90,18 +95,17 @@ impl RcloneInner {
     }
 
     async fn start(&mut self) -> Result<(), String> {
+        // S-01: 자격증명을 CLI 인자(--rc-user/--rc-pass) 대신 환경변수로 전달해 ps 목록 노출 차단
         let child = Command::new(&self.rclone_bin)
             .args([
                 "rcd",
                 "--rc-addr",
                 &format!("127.0.0.1:{}", self.port),
-                "--rc-user",
-                &self.user,
-                "--rc-pass",
-                &self.password,
                 "--transfers",
                 "4",
             ])
+            .env("RCLONE_RC_USER", &self.user)
+            .env("RCLONE_RC_PASS", &self.password)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -124,6 +128,7 @@ impl RcloneInner {
                 _ => tokio::time::sleep(Duration::from_millis(200)).await,
             }
         }
+        self.shutdown().await;
         Err("rclone rcd 데몬 시작에 실패했습니다.".to_string())
     }
 
@@ -374,5 +379,42 @@ impl RcloneClient {
 
     pub async fn stats(&self) -> Result<Value, String> {
         self.call("/core/stats", json!({})).await
+    }
+
+    /// S-01: 인증된 로컬 JSON-RPC로 리모트를 생성해 비밀번호/client_secret이 ps 인자에 남지 않도록 처리
+    pub async fn config_create(
+        &self,
+        name: &str,
+        remote_type: &str,
+        parameters: Value,
+        opt: Value,
+    ) -> Result<Value, String> {
+        self.call(
+            "/config/create",
+            json!({
+                "name": name,
+                "type": remote_type,
+                "parameters": parameters,
+                "opt": opt,
+            }),
+        )
+        .await
+    }
+
+    pub async fn config_update(
+        &self,
+        name: &str,
+        parameters: Value,
+        opt: Value,
+    ) -> Result<Value, String> {
+        self.call(
+            "/config/update",
+            json!({
+                "name": name,
+                "parameters": parameters,
+                "opt": opt,
+            }),
+        )
+        .await
     }
 }

@@ -42,7 +42,7 @@
           <select id="mode-gdrive" class="mini-select" aria-label="Google Drive 연동 모드">
             <option value="auto">자동</option>
             <option value="api">Mode A (API)</option>
-            <option value="bridge">Mode B (브리지)</option>
+            <option value="bridge">Mode B (Bridge)</option>
           </select>
         </div>
         <div class="mode-chip">
@@ -50,7 +50,7 @@
           <select id="mode-onedrive" class="mini-select" aria-label="OneDrive 연동 모드">
             <option value="auto">자동</option>
             <option value="api">Mode A (API)</option>
-            <option value="bridge">Mode B (브리지)</option>
+            <option value="bridge">Mode B (Bridge)</option>
           </select>
         </div>
         <div class="mode-chip">
@@ -58,7 +58,7 @@
           <select id="mode-icloud" class="mini-select" aria-label="iCloud 연동 모드">
             <option value="auto">자동</option>
             <option value="api">Mode A (API)</option>
-            <option value="bridge">Mode B (브리지)</option>
+            <option value="bridge">Mode B (Bridge)</option>
           </select>
         </div>
       </div>
@@ -89,10 +89,10 @@
           <span>초대용량 시 Mode A 자동 우회</span>
         </label>
 
-        <label class="toggle-item">
+        <label class="toggle-item" title="iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac에서 비웁니다. 클라우드 원본은 남고, 파일은 클라우드에만 있는 상태가 됩니다. 기본값은 꺼짐입니다.">
           <input type="checkbox" id="chk-force-evict" />
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
-          <span>읽기 후 항상 Evict 시도</span>
+          <span>Mac에 받아둔 파일도 전송 후 비우기</span>
         </label>
 
         <label class="toggle-item" title="전송 시 macOS NFD 자소 분리 · CP949/UTF-8 모지바케 · URL 인코딩 파일명을 표준 NFC로 자동 보정합니다">

@@ -152,50 +152,20 @@ class ICloudConfigWorker(QThread):
     def run(self) -> None:
         self.log_signal.emit("▶ iCloud Drive (Mode A) 설정 시작 중...")
         try:
-            cmd = [
-                self.rclone.rclone_bin,
-                "config",
-                "create",
+            # S-01: 비밀번호 및 2FA 코드를 CLI 인자 대신 로컬 인증 JSON-RPC로 전달 (ps 노출 차단)
+            data = self.rclone.config_create(
                 "iclouddrive",
                 "iclouddrive",
-                f"apple_id={self.apple_id}",
-                f"password={self.password}",
-                "--obscure",
-                "--non-interactive",
-            ]
+                {"apple_id": self.apple_id, "password": self.password},
+                {"obscure": True, "nonInteractive": True},
+            )
             step_count = 0
             while not self._cancelled and step_count < 10:
                 step_count += 1
-                rc, out, err = self._run_step(cmd)
-                if self._cancelled:
-                    self.finished_signal.emit(False, "iCloud Mode A 설정이 취소되었습니다.")
-                    return
-
-                if err.strip():
-                    for line in err.strip().splitlines():
-                        self.log_signal.emit(f"  {line}")
-
-                if rc != 0:
-                    self.finished_signal.emit(
-                        False,
-                        f"iCloud Mode A 설정 실패 (종료 코드 {rc}). Apple ID/비밀번호 또는 2FA 코드를 확인해 주세요.",
-                    )
-                    return
-
-                if not out.strip():
-                    break
-
-                try:
-                    data = json.loads(out)
-                except json.JSONDecodeError:
-                    self.log_signal.emit(f"  {out.strip()}")
-                    break
-
                 state = str(data.get("State") or "")
                 err_msg = str(data.get("Error") or "")
                 if err_msg:
                     self.log_signal.emit(f"  ⚠️ {err_msg}")
-
                 if not state:
                     break
 
@@ -214,18 +184,16 @@ class ICloudConfigWorker(QThread):
                     return
 
                 answer = self._prompt_answer or ""
-                cmd = [
-                    self.rclone.rclone_bin,
-                    "config",
-                    "update",
+                data = self.rclone.config_update(
                     "iclouddrive",
-                    "--non-interactive",
-                    "--continue",
-                    "--state",
-                    state,
-                    "--result",
-                    answer,
-                ]
+                    {},
+                    {
+                        "nonInteractive": True,
+                        "continue": True,
+                        "state": state,
+                        "result": answer,
+                    },
+                )
 
             self.log_signal.emit("🔄 rclone 데몬 설정을 새로고침하는 중...")
             self.rclone.reload_config()
@@ -679,21 +647,43 @@ class SetupWizardDialog(QDialog):
             )
             return
 
-        cmd = [
-            self.rclone.rclone_bin,
-            "config",
-            "create",
-            "gdrive",
-            "drive",
-            "scope=drive",
-            "team_drive=",
-            "config_is_local=true",
-        ]
         if client_id and client_secret:
-            cmd.extend([f"client_id={client_id}", f"client_secret={client_secret}"])
+            # S-01: client_secret을 CLI 인자에 넣지 않고 JSON-RPC로 선저장 후 OAuth만 갱신
+            try:
+                self.rclone.config_create(
+                    "gdrive",
+                    "drive",
+                    {
+                        "scope": "drive",
+                        "team_drive": "",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                    },
+                    {"nonInteractive": True},
+                )
+            except Exception as e:
+                QMessageBox.warning(self, "설정 오류", f"Client ID/Secret 저장 실패: {e}")
+                return
+            cmd = [
+                self.rclone.rclone_bin,
+                "config",
+                "update",
+                "gdrive",
+                "config_is_local=true",
+            ]
         else:
-            # rclone v1.76+에서 공용 client_id 경고 기본값이 false이므로 명시적으로 true 전달
-            cmd.append("config_shared_client_id=true")
+            cmd = [
+                self.rclone.rclone_bin,
+                "config",
+                "create",
+                "gdrive",
+                "drive",
+                "scope=drive",
+                "team_drive=",
+                "config_is_local=true",
+                # rclone v1.76+에서 공용 client_id 경고 기본값이 false이므로 명시적으로 true 전달
+                "config_shared_client_id=true",
+            ]
 
         self._start_config_worker(cmd, "Google Drive (Mode A) OAuth 연결")
 

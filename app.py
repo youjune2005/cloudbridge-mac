@@ -262,7 +262,7 @@ class MainWindow(QMainWindow):
             cb = QComboBox()
             cb.addItem("자동(권장)", "auto")
             cb.addItem("Mode A (API)", "api")
-            cb.addItem("Mode B (로컬 브리지)", "bridge")
+            cb.addItem("Mode B (Bridge)", "bridge")
             cb.currentIndexChanged.connect(self.on_modes_changed)
             self.mode_combos[prov] = cb
             mode_row.addWidget(cb)
@@ -283,7 +283,11 @@ class MainWindow(QMainWindow):
         self.chk_fallback.setChecked(True)
         guard_row.addWidget(self.chk_fallback)
 
-        self.chk_force_evict = QCheckBox("읽기 후 항상 Evict 시도")
+        self.chk_force_evict = QCheckBox("Mac에 받아둔 파일도 전송 후 비우기")
+        self.chk_force_evict.setToolTip(
+            "iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac에서 비웁니다. "
+            "클라우드 원본은 남고, 파일은 클라우드에만 있는 상태가 됩니다. 기본값은 꺼짐입니다."
+        )
         self.chk_force_evict.setChecked(False)
         guard_row.addWidget(self.chk_force_evict)
 
@@ -408,7 +412,7 @@ class MainWindow(QMainWindow):
                         CloudEndpoint(
                             key=f"{prov}:bridge:{b.name}",
                             provider=prov,
-                            label=f"{b.name} (Mode B: 브리지)",
+                            label=f"{b.name} (Mode B: Bridge)",
                             fs=str(b.root),
                             is_local_bridge=True,
                             local_root=b.root,

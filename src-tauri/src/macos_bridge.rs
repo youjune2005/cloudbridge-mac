@@ -60,26 +60,26 @@ pub enum SyncGateResult {
 }
 
 fn find_bridge_bin() -> Result<PathBuf, String> {
-    // 1. 컴파일 시점 프로젝트 내 bin/cb-macos-bridge
+    // S-06: 번들 Resources 또는 실행 파일 인접 바이너리를 최우선 탐색 (이동/배포 시 컴파일 시점 경로 하이재킹 방지)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let resource = dir.join("../Resources/bin/cb-macos-bridge");
+            if resource.is_file() {
+                return Ok(resource);
+            }
+            let sibling = dir.join("cb-macos-bridge");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    // 개발 환경(cargo run / cargo test) 폴백
     let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("bin")
         .join("cb-macos-bridge");
     if manifest_bin.is_file() {
         return Ok(manifest_bin);
-    }
-
-    // 2. macOS .app 번들 Resources/bin/cb-macos-bridge 또는 실행 파일 옆
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("cb-macos-bridge");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-            let resource = dir.join("../Resources/bin/cb-macos-bridge");
-            if resource.is_file() {
-                return Ok(resource);
-            }
-        }
     }
 
     Err("Apple Swift 브리지 바이너리(cb-macos-bridge)를 찾을 수 없습니다.".to_string())

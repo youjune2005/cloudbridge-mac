@@ -1,6 +1,7 @@
 use crate::filename_fix;
 use crate::macos_bridge::{self, SyncGateResult};
 use crate::rclone::{join_fs_path, RcloneClient};
+use crate::security;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -173,10 +174,10 @@ fn resolve_repaired_dst(
     raw_target_subpath: &str,
     fix_enabled: bool,
     used_dsts: &mut HashSet<String>,
-) -> String {
-    let clean_sub = raw_target_subpath.trim_matches('/');
+) -> Result<String, String> {
+    let clean_sub = security::validate_rel_path(raw_target_subpath, false)?;
     let final_sub = if fix_enabled {
-        let fix = filename_fix::fix_rel_path(clean_sub);
+        let fix = filename_fix::fix_rel_path(&clean_sub);
         if fix.changed {
             emit_log(
                 app,
@@ -188,9 +189,9 @@ fn resolve_repaired_dst(
                 ),
             );
         }
-        fix.fixed
+        security::validate_rel_path(&fix.fixed, false)?
     } else {
-        clean_sub.to_string()
+        clean_sub
     };
 
     let combined = if dst_prefix.is_empty() {
@@ -205,7 +206,7 @@ fn resolve_repaired_dst(
             format!("  ℹ️ 보정 후 이름 충돌 방지: '{combined}' → '{deduped}'"),
         );
     }
-    deduped
+    Ok(deduped)
 }
 
 async fn expand_items(
@@ -218,26 +219,28 @@ async fn expand_items(
 ) -> Result<Vec<FileTask>, String> {
     let mut tasks = Vec::new();
     let mut used_dsts: HashSet<String> = HashSet::new();
-    let dst_prefix = dst_dir.trim_matches('/');
+    let dst_prefix = security::validate_rel_path(dst_dir, true)?;
 
     for item in items {
+        let clean_name = security::validate_single_name(&item.name)?;
+        let clean_item_rel = security::validate_rel_path(&item.rel_path, false)?;
         if !item.is_dir {
             let dst_rel = resolve_repaired_dst(
                 app,
-                dst_prefix,
-                &item.name,
+                &dst_prefix,
+                &clean_name,
                 fix_korean_filenames,
                 &mut used_dsts,
-            );
+            )?;
             tasks.push(FileTask {
-                src_rel: item.rel_path.clone(),
+                src_rel: clean_item_rel,
                 dst_rel,
                 size: item.size,
             });
         } else {
-            emit_log(app, format!("📂 폴더 스캔 중: {}", item.rel_path));
-            let entries = rclone.list_dir(&src.fs, &item.rel_path, true).await?;
-            let src_base = item.rel_path.trim_matches('/');
+            emit_log(app, format!("📂 폴더 스캔 중: {clean_item_rel}"));
+            let entries = rclone.list_dir(&src.fs, &clean_item_rel, true).await?;
+            let src_base = clean_item_rel.as_str();
             for e in entries {
                 if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
                     continue;
@@ -250,24 +253,26 @@ async fn expand_items(
                 if raw_path.is_empty() {
                     continue;
                 }
+                // S-02: 원격 클라우드 목록에 악성 경로 순회(../)가 포함된 경우 차단
+                let safe_raw = security::validate_rel_path(raw_path, false)?;
                 // rclone /operations/list의 Path는 fs 기준 전체 상대 경로를 반환하므로 중복 접두어를 제거
                 let (src_rel, inner_sub) = if !src_base.is_empty() {
-                    if let Some(stripped) = raw_path.strip_prefix(&format!("{src_base}/")) {
-                        (raw_path.to_string(), stripped.to_string())
+                    if let Some(stripped) = safe_raw.strip_prefix(&format!("{src_base}/")) {
+                        (safe_raw.clone(), stripped.to_string())
                     } else {
-                        (format!("{src_base}/{raw_path}"), raw_path.to_string())
+                        (format!("{src_base}/{safe_raw}"), safe_raw)
                     }
                 } else {
-                    (raw_path.to_string(), raw_path.to_string())
+                    (safe_raw.clone(), safe_raw)
                 };
-                let raw_dst_sub = format!("{}/{inner_sub}", item.name);
+                let raw_dst_sub = format!("{clean_name}/{inner_sub}");
                 let dst_rel = resolve_repaired_dst(
                     app,
-                    dst_prefix,
+                    &dst_prefix,
                     &raw_dst_sub,
                     fix_korean_filenames,
                     &mut used_dsts,
-                );
+                )?;
                 let size = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
                 tasks.push(FileTask {
                     src_rel,
@@ -357,7 +362,7 @@ async fn run_direct(
     req: &TransferRequest,
 ) -> Result<(), String> {
     let total = req.items.len();
-    let dst_prefix = req.dst_dir.trim_matches('/');
+    let dst_prefix = security::validate_rel_path(&req.dst_dir, true)?;
     let fix_enabled = req.guard.fix_korean_filenames;
     let mut used_dsts: HashSet<String> = HashSet::new();
 
@@ -365,15 +370,17 @@ async fn run_direct(
         if ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
-        emit_progress(app, idx, total, format!("직접 전송 중: {}", item.name));
+        let clean_name = security::validate_single_name(&item.name)?;
+        let clean_item_rel = security::validate_rel_path(&item.rel_path, false)?;
+        emit_progress(app, idx, total, format!("직접 전송 중: {clean_name}"));
 
         if item.is_dir {
             // 폴더 내부에 깨진 한글/NFD 파일명이 포함되어 있는지 먼저 점검
             let mut inner_needs_fix = false;
             let mut inner_entries: Vec<(String, String)> = Vec::new();
             if fix_enabled {
-                if let Ok(entries) = rclone.list_dir(&req.src.fs, &item.rel_path, true).await {
-                    let src_base = item.rel_path.trim_matches('/');
+                if let Ok(entries) = rclone.list_dir(&req.src.fs, &clean_item_rel, true).await {
+                    let src_base = clean_item_rel.as_str();
                     for e in entries {
                         if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
                             continue;
@@ -386,14 +393,15 @@ async fn run_direct(
                         if raw_path.is_empty() {
                             continue;
                         }
+                        let safe_raw = security::validate_rel_path(raw_path, false)?;
                         let (src_rel, inner_sub) = if !src_base.is_empty() {
-                            if let Some(stripped) = raw_path.strip_prefix(&format!("{src_base}/")) {
-                                (raw_path.to_string(), stripped.to_string())
+                            if let Some(stripped) = safe_raw.strip_prefix(&format!("{src_base}/")) {
+                                (safe_raw.clone(), stripped.to_string())
                             } else {
-                                (format!("{src_base}/{raw_path}"), raw_path.to_string())
+                                (format!("{src_base}/{safe_raw}"), safe_raw)
                             }
                         } else {
-                            (raw_path.to_string(), raw_path.to_string())
+                            (safe_raw.clone(), safe_raw)
                         };
                         if filename_fix::fix_rel_path(&inner_sub).changed {
                             inner_needs_fix = true;
@@ -407,8 +415,7 @@ async fn run_direct(
                 emit_log(
                     app,
                     format!(
-                        "✨ 폴더 '{}' 내부에서 깨진/NFD 한글 파일명이 감지되어 파일 단위로 보정 전송합니다 ({}개 파일).",
-                        item.name,
+                        "✨ 폴더 '{clean_name}' 내부에서 깨진/NFD 한글 파일명이 감지되어 파일 단위로 보정 전송합니다 ({}개 파일).",
                         inner_entries.len()
                     ),
                 );
@@ -416,14 +423,17 @@ async fn run_direct(
                     if ctrl.cancel_flag.load(Ordering::Relaxed) {
                         return Err("사용자가 전송을 취소했습니다.".to_string());
                     }
-                    let raw_dst_sub = format!("{}/{sub}", item.name);
+                    let raw_dst_sub = format!("{clean_name}/{sub}");
                     let dst_rel = resolve_repaired_dst(
                         app,
-                        dst_prefix,
+                        &dst_prefix,
                         &raw_dst_sub,
                         true,
                         &mut used_dsts,
-                    );
+                    )?;
+                    if security::is_same_destination(&req.src.fs, src_rel, &req.dst.fs, &dst_rel) {
+                        continue;
+                    }
                     let fname = Path::new(&dst_rel)
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -445,19 +455,22 @@ async fn run_direct(
                     };
                     wait_job(rclone, ctrl, jobid).await?;
                 }
-                emit_log(app, format!("  ✓ 폴더 보정 전송 완료: {}", item.name));
-                emit_progress(app, idx + 1, total, format!("완료: {}", item.name));
+                emit_log(app, format!("  ✓ 폴더 보정 전송 완료: {clean_name}"));
+                emit_progress(app, idx + 1, total, format!("완료: {clean_name}"));
                 continue;
             }
 
             let dst_rel = resolve_repaired_dst(
                 app,
-                dst_prefix,
-                &item.name,
+                &dst_prefix,
+                &clean_name,
                 fix_enabled,
                 &mut used_dsts,
-            );
-            let src_full = join_fs_path(&req.src.fs, &item.rel_path);
+            )?;
+            if security::is_same_destination(&req.src.fs, &clean_item_rel, &req.dst.fs, &dst_rel) {
+                return Err("출발지와 도착지 폴더가 동일합니다.".to_string());
+            }
+            let src_full = join_fs_path(&req.src.fs, &clean_item_rel);
             let dst_full = join_fs_path(&req.dst.fs, &dst_rel);
             let jobid = if req.move_mode {
                 rclone.move_dir(&src_full, &dst_full).await?
@@ -468,25 +481,28 @@ async fn run_direct(
         } else {
             let dst_rel = resolve_repaired_dst(
                 app,
-                dst_prefix,
-                &item.name,
+                &dst_prefix,
+                &clean_name,
                 fix_enabled,
                 &mut used_dsts,
-            );
+            )?;
+            if security::is_same_destination(&req.src.fs, &clean_item_rel, &req.dst.fs, &dst_rel) {
+                return Err("출발지와 도착지 파일 경로가 동일합니다.".to_string());
+            }
             let jobid = if req.move_mode {
                 rclone
-                    .move_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
+                    .move_file(&req.src.fs, &clean_item_rel, &req.dst.fs, &dst_rel)
                     .await?
             } else {
                 rclone
-                    .copy_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
+                    .copy_file(&req.src.fs, &clean_item_rel, &req.dst.fs, &dst_rel)
                     .await?
             };
             wait_job(rclone, ctrl, jobid).await?;
         }
 
-        emit_log(app, format!("  ✓ 완료: {}", item.name));
-        emit_progress(app, idx + 1, total, format!("완료: {}", item.name));
+        emit_log(app, format!("  ✓ 완료: {clean_name}"));
+        emit_progress(app, idx + 1, total, format!("완료: {clean_name}"));
     }
 
     Ok(())
@@ -579,7 +595,7 @@ async fn run_bridged(
                 .ok_or_else(|| "출발지 로컬 브리지 경로가 없습니다.".to_string())?;
 
             for task in batch {
-                let src_local = PathBuf::from(src_root).join(&task.src_rel);
+                let src_local = security::resolve_safe_local_path(src_root, &task.src_rel, false)?;
                 let fname = src_local
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -621,10 +637,10 @@ async fn run_bridged(
 
         for task in batch {
             let src_local = if req.src.is_local_bridge {
-                req.src
-                    .local_root
-                    .as_deref()
-                    .map(|r| PathBuf::from(r).join(&task.src_rel))
+                match req.src.local_root.as_deref() {
+                    Some(r) => Some(security::resolve_safe_local_path(r, &task.src_rel, false)?),
+                    None => None,
+                }
             } else {
                 None
             };
@@ -633,7 +649,7 @@ async fn run_bridged(
                 None => true,
             };
 
-            let dst_local = PathBuf::from(dst_root).join(&task.dst_rel);
+            let dst_local = security::resolve_safe_local_path(dst_root, &task.dst_rel, false)?;
             if let Some(parent) = dst_local.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await

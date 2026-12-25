@@ -1,7 +1,8 @@
 use crate::macos_bridge::{self, DiscoverResponse};
 use crate::rclone::RcloneClient;
+use crate::security;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,7 @@ pub struct ICloudStepResponse {
 
 #[derive(Clone)]
 pub struct WizardController {
+    pub running: Arc<AtomicBool>,
     pub active_child: Arc<Mutex<Option<Child>>>,
     pub cancelled: Arc<AtomicBool>,
 }
@@ -44,9 +46,21 @@ pub struct WizardController {
 impl WizardController {
     pub fn new() -> Self {
         Self {
+            running: Arc::new(AtomicBool::new(false)),
             active_child: Arc::new(Mutex::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn try_acquire(&self) -> Result<(), String> {
+        self.running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ())
+            .map_err(|_| "이미 다른 마법사 작업이 진행 중입니다.".to_string())
+    }
+
+    pub fn release(&self) {
+        self.running.store(false, Ordering::SeqCst);
     }
 
     pub async fn cancel(&self) {
@@ -113,6 +127,7 @@ pub async fn run_oauth_command(
     {
         Ok(c) => c,
         Err(e) => {
+            ctrl.release();
             let _ = app.emit(
                 "wizard-finished",
                 WizardFinishedEvent {
@@ -134,7 +149,7 @@ pub async fn run_oauth_command(
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
-                    emit_wizard_log(&app_out, format!("  {line}"));
+                    emit_wizard_log(&app_out, format!("  {}", security::redact_secret_line(&line)));
                 }
             }
         }
@@ -149,7 +164,7 @@ pub async fn run_oauth_command(
                 if trimmed.is_empty() {
                     continue;
                 }
-                emit_wizard_log(&app_err, format!("  {trimmed}"));
+                emit_wizard_log(&app_err, format!("  {}", security::redact_secret_line(trimmed)));
                 if trimmed.contains("127.0.0.1:53682") {
                     emit_wizard_log(
                         &app_err,
@@ -174,6 +189,7 @@ pub async fn run_oauth_command(
     let _ = err_task.await;
 
     if ctrl.cancelled.load(Ordering::Relaxed) {
+        ctrl.release();
         let _ = app.emit(
             "wizard-finished",
             WizardFinishedEvent {
@@ -186,6 +202,7 @@ pub async fn run_oauth_command(
 
     let ok_code = status.map(|s| s.success()).unwrap_or(false);
     if !ok_code {
+        ctrl.release();
         let code = status.and_then(|s| s.code()).unwrap_or(-1);
         let _ = app.emit(
             "wizard-finished",
@@ -199,6 +216,7 @@ pub async fn run_oauth_command(
 
     emit_wizard_log(&app, "🔄 rclone 데몬 설정을 새로고침하는 중...");
     if let Err(e) = rclone.reload_config().await {
+        ctrl.release();
         let _ = app.emit(
             "wizard-finished",
             WizardFinishedEvent {
@@ -209,6 +227,7 @@ pub async fn run_oauth_command(
         return;
     }
 
+    ctrl.release();
     let _ = app.emit(
         "wizard-finished",
         WizardFinishedEvent {
@@ -218,6 +237,29 @@ pub async fn run_oauth_command(
     );
 }
 
+/// S-01: 개인 Google Cloud client_id/client_secret을 CLI 인자가 아닌 로컬 인증 JSON-RPC로 안전하게 선저장
+pub async fn prepare_gdrive_credentials(
+    rclone: &RcloneClient,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<(), String> {
+    rclone
+        .config_create(
+            "gdrive",
+            "drive",
+            json!({
+                "scope": "drive",
+                "team_drive": "",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }),
+            json!({ "nonInteractive": true }),
+        )
+        .await
+        .map(|_| ())
+}
+
+/// S-01: Apple ID 비밀번호 및 2FA 코드를 CLI 인자 대신 로컬 인증 JSON-RPC로 처리 (ps 노출 0건)
 pub async fn run_icloud_step(
     app: &AppHandle,
     rclone: &RcloneClient,
@@ -226,93 +268,47 @@ pub async fn run_icloud_step(
     continue_state: Option<String>,
     continue_result: Option<String>,
 ) -> Result<ICloudStepResponse, String> {
-    let rclone_bin = rclone.rclone_bin().await;
-
-    let args: Vec<String> = if let Some(state) = continue_state {
+    let data: Value = if let Some(state) = continue_state {
+        let clean_state = security::validate_wizard_input(&state, "인증 상태", false)?;
+        let clean_result = security::validate_wizard_input(
+            &continue_result.unwrap_or_default(),
+            "인증 코드",
+            false,
+        )?;
         emit_wizard_log(app, "  🔐 Apple 2FA 인증 코드를 전송하는 중...");
-        vec![
-            "config".into(),
-            "update".into(),
-            "iclouddrive".into(),
-            "--non-interactive".into(),
-            "--continue".into(),
-            "--state".into(),
-            state,
-            "--result".into(),
-            continue_result.unwrap_or_default(),
-        ]
+        rclone
+            .config_update(
+                "iclouddrive",
+                json!({}),
+                json!({
+                    "nonInteractive": true,
+                    "continue": true,
+                    "state": clean_state,
+                    "result": clean_result,
+                }),
+            )
+            .await?
     } else {
-        let id = apple_id.unwrap_or_default();
-        let pw = password.unwrap_or_default();
-        if id.trim().is_empty() || pw.is_empty() {
+        let id = security::validate_wizard_input(apple_id.unwrap_or_default().trim(), "Apple ID", true)?;
+        let pw = security::validate_wizard_input(&password.unwrap_or_default(), "비밀번호", false)?;
+        if id.is_empty() || pw.is_empty() {
             return Err("Apple ID와 비밀번호를 모두 입력해 주세요.".to_string());
         }
         emit_wizard_log(app, "▶ iCloud Drive (Mode A) 설정 시작 중...");
-        vec![
-            "config".into(),
-            "create".into(),
-            "iclouddrive".into(),
-            "iclouddrive".into(),
-            format!("apple_id={}", id.trim()),
-            format!("password={pw}"),
-            "--obscure".into(),
-            "--non-interactive".into(),
-        ]
-    };
-
-    let output = Command::new(&rclone_bin)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("iCloud 설정 실행 실패: {e}"))?;
-
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        for line in stderr.lines() {
-            emit_wizard_log(app, format!("  {line}"));
-        }
-    }
-
-    if !output.status.success() {
-        return Err(format!(
-            "iCloud Mode A 설정 실패 (종료 코드 {}). Apple ID/비밀번호 또는 2FA 코드를 확인해 주세요.",
-            output.status.code().unwrap_or(-1)
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stdout.is_empty() {
-        emit_wizard_log(app, "🔄 rclone 데몬 설정을 새로고침하는 중...");
-        rclone.reload_config().await?;
-        return Ok(ICloudStepResponse {
-            done: true,
-            state: String::new(),
-            option_name: String::new(),
-            help_text: String::new(),
-            is_password: false,
-            error: String::new(),
-            message: "✅ iCloud Drive (Mode A: iclouddrive:) 연결이 완료되었습니다.".to_string(),
-        });
-    }
-
-    let data: Value = match serde_json::from_str(&stdout) {
-        Ok(v) => v,
-        Err(_) => {
-            emit_wizard_log(app, format!("  {stdout}"));
-            rclone.reload_config().await?;
-            return Ok(ICloudStepResponse {
-                done: true,
-                state: String::new(),
-                option_name: String::new(),
-                help_text: String::new(),
-                is_password: false,
-                error: String::new(),
-                message: "✅ iCloud Drive (Mode A) 설정이 완료되었습니다.".to_string(),
-            });
-        }
+        rclone
+            .config_create(
+                "iclouddrive",
+                "iclouddrive",
+                json!({
+                    "apple_id": id,
+                    "password": pw,
+                }),
+                json!({
+                    "obscure": true,
+                    "nonInteractive": true,
+                }),
+            )
+            .await?
     };
 
     let state = data
@@ -369,7 +365,7 @@ pub async fn run_icloud_step(
     })
 }
 
-pub async fn run_test_all(app: AppHandle, rclone: RcloneClient) {
+pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardController) {
     let mut targets: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -384,6 +380,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient) {
             }
         }
         Err(e) => {
+            ctrl.release();
             let _ = app.emit(
                 "wizard-finished",
                 WizardFinishedEvent {
@@ -405,11 +402,12 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient) {
         .chain(bridges.icloud.into_iter())
     {
         if seen.insert(b.root.clone()) {
-            targets.push((format!("{} (Mode B: 로컬 브리지)", b.name), b.root));
+            targets.push((format!("{} (Mode B: Bridge)", b.name), b.root));
         }
     }
 
     if targets.is_empty() {
+        ctrl.release();
         emit_wizard_log(
             &app,
             "⚠️ 테스트할 연결된 클라우드(API 또는 로컬 브리지)가 없습니다.",
@@ -460,6 +458,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient) {
     }
 
     let summary = format!("테스트 완료: 성공 {ok_count}건 / 실패 {fail_count}건");
+    ctrl.release();
     let _ = app.emit(
         "wizard-finished",
         WizardFinishedEvent {

@@ -145,15 +145,37 @@ def wait_until_uploaded(
     return "cancelled"
 
 
+def _is_inside_authorized_bridge(path: Path, allow_cs_root: bool = False) -> Optional[Path]:
+    if path.is_symlink() or not path.exists():
+        return None
+    resolved = path.resolve()
+    icloud_real = ICLOUD_DRIVE_ROOT.resolve()
+    cs_real = CLOUD_STORAGE_ROOT.resolve()
+    try:
+        resolved.relative_to(icloud_real)
+        return resolved
+    except ValueError:
+        pass
+    try:
+        rel = resolved.relative_to(cs_real)
+        if allow_cs_root or str(rel) != ".":
+            return resolved
+    except ValueError:
+        pass
+    return None
+
+
 def evict_local_copy(path: Path) -> tuple[bool, str]:
     """클라우드 원본을 유지한 채 로컬 캐시만 비웁니다."""
-    if not path.exists():
-        return False, "파일이 존재하지 않습니다."
+    safe = _is_inside_authorized_bridge(path, allow_cs_root=False)
+    if safe is None:
+        return False, "허용된 클라우드 로컬 브리지 경로가 아니거나 심볼릭 링크입니다."
     fm = NSFileManager.defaultManager()
-    ok, err = fm.evictUbiquitousItemAtURL_error_(_to_nsurl(path), None)
+    ok, err = fm.evictUbiquitousItemAtURL_error_(_to_nsurl(safe), None)
     return bool(ok), str(err) if err else ""
 
 
 def open_in_finder(path: Path) -> None:
-    if path.exists():
-        subprocess.Popen(["open", str(path)])
+    safe = _is_inside_authorized_bridge(path, allow_cs_root=True)
+    if safe is not None and safe.is_dir():
+        subprocess.Popen(["/usr/bin/open", "-a", "Finder", "--", str(safe)])

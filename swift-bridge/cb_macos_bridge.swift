@@ -175,13 +175,53 @@ func handleUploadState(_ path: String) {
     }
 }
 
+func isSymlink(_ path: String) -> Bool {
+    var st = stat()
+    if lstat(path, &st) == 0 {
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+    return false
+}
+
+/// S-02 & S-05: 허용된 macOS 클라우드 로컬 브리지 내부 경로이며 심볼릭 링크가 아닌지 검증
+func resolveAuthorizedBridgePath(_ rawPath: String, allowCloudStorageRoot: Bool) -> String? {
+    guard !rawPath.isEmpty,
+          !rawPath.contains("\0"),
+          !isSymlink(rawPath),
+          FileManager.default.fileExists(atPath: rawPath) else {
+        return nil
+    }
+    let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let icloudRoot = home
+        .appendingPathComponent("Library")
+        .appendingPathComponent("Mobile Documents")
+        .appendingPathComponent("com~apple~CloudDocs")
+        .resolvingSymlinksInPath().standardizedFileURL.path
+    let cloudStorageRoot = home
+        .appendingPathComponent("Library")
+        .appendingPathComponent("CloudStorage")
+        .resolvingSymlinksInPath().standardizedFileURL.path
+
+    if resolved == icloudRoot || resolved.hasPrefix(icloudRoot + "/") {
+        return resolved
+    }
+    if resolved.hasPrefix(cloudStorageRoot + "/") {
+        return resolved
+    }
+    if allowCloudStorageRoot && resolved == cloudStorageRoot {
+        return resolved
+    }
+    return nil
+}
+
 func handleEvict(_ path: String) {
-    guard FileManager.default.fileExists(atPath: path) else {
-        emitJSON(EvictResponse(ok: false, error: "파일이 존재하지 않습니다."))
+    guard let safePath = resolveAuthorizedBridgePath(path, allowCloudStorageRoot: false) else {
+        emitJSON(EvictResponse(ok: false, error: "허용된 클라우드 로컬 브리지 경로가 아니거나 심볼릭 링크입니다."))
         return
     }
     // 규칙 준수: 절대 removeItem/unlink를 사용하지 않고 공식 evictUbiquitousItem만 호출
-    let url = URL(fileURLWithPath: path)
+    let url = URL(fileURLWithPath: safePath)
     do {
         try FileManager.default.evictUbiquitousItem(at: url)
         emitJSON(EvictResponse(ok: true, error: ""))
@@ -190,10 +230,24 @@ func handleEvict(_ path: String) {
     }
 }
 
-func handleOpen(_ target: String) {
+func handleOpenFinder(_ rawPath: String) {
+    // S-02: 허용된 로컬 브리지 내부의 실제 디렉터리만 Finder로 열기 ('-a Finder --'로 앱 실행/플래그 주입 차단)
+    guard let safePath = resolveAuthorizedBridgePath(rawPath, allowCloudStorageRoot: true),
+          isDirectory(URL(fileURLWithPath: safePath)) else {
+        emitJSON(["ok": false])
+        return
+    }
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    task.arguments = [target]
+    task.arguments = ["-a", "Finder", "--", safePath]
+    try? task.run()
+    emitJSON(["ok": true])
+}
+
+func handleOpenSettings() {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    task.arguments = ["--", "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"]
     try? task.run()
     emitJSON(["ok": true])
 }
@@ -221,13 +275,13 @@ case "evict":
     let p = args.count >= 3 ? args[2] : ""
     handleEvict(p)
 case "open-finder":
-    if args.count >= 3, FileManager.default.fileExists(atPath: args[2]) {
-        handleOpen(args[2])
+    if args.count >= 3 {
+        handleOpenFinder(args[2])
     } else {
         emitJSON(["ok": false])
     }
 case "open-icloud-settings":
-    handleOpen("x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane")
+    handleOpenSettings()
 default:
     fputs("Unknown command: \(args[1])\n", stderr)
     exit(2)

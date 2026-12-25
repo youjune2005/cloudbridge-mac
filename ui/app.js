@@ -26,12 +26,28 @@ function formatBytes(num) {
   return `${val.toFixed(1)} PB`;
 }
 
+const ALLOWED_STATUS_KINDS = new Set(["folder", "local", "cloud", "api"]);
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function createEntryIcon(isDir) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = (isDir ? ICON_FOLDER : ICON_FILE).trim();
+  return tpl.content.firstElementChild;
+}
+
+function createEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = String(text);
+  return el;
 }
 
 function showToast(message, kind = "info") {
@@ -251,11 +267,10 @@ class CloudPaneController {
       if (myToken !== this.loadingToken) return;
       this.entries = [];
       this.filteredEntries = [];
-      this.listEl.innerHTML = `
-        <div class="pane-placeholder error">
-          <strong>불러오기 실패</strong>
-          <span>${escapeHtml(e)}</span>
-        </div>`;
+      const placeholder = createEl("div", "pane-placeholder error");
+      placeholder.appendChild(createEl("strong", "", "불러오기 실패"));
+      placeholder.appendChild(createEl("span", "", String(e)));
+      this.listEl.replaceChildren(placeholder);
       this.summaryEl.textContent = "연결 확인 필요";
       this.updateSelectionSummary();
     }
@@ -268,10 +283,11 @@ class CloudPaneController {
       : this.entries;
 
     if (this.filteredEntries.length === 0) {
-      this.listEl.innerHTML = `
-        <div class="pane-placeholder">
-          <span>${q ? "검색 결과가 없습니다." : "이 폴더가 비어 있습니다."}</span>
-        </div>`;
+      const placeholder = createEl("div", "pane-placeholder");
+      placeholder.appendChild(
+        createEl("span", "", q ? "검색 결과가 없습니다." : "이 폴더가 비어 있습니다.")
+      );
+      this.listEl.replaceChildren(placeholder);
       this.summaryEl.textContent = `항목 ${this.entries.length}개`;
       this.updateSelectionSummary();
       return;
@@ -284,25 +300,31 @@ class CloudPaneController {
       row.className = `file-row ${entry.is_dir ? "is-dir" : ""} ${isSel ? "selected" : ""}`;
       row.dataset.index = String(idx);
 
-      const fixTagHtml = entry.needs_name_fix
-        ? `<span class="fix-tag" title="전송 시 자동 보정 → ${escapeHtml(entry.fixed_name || "")} (${escapeHtml(entry.fix_reason || "")})">✨ 보정 예정</span>`
-        : "";
+      // S-04: 신뢰할 수 없는 클라우드 파일명은 innerHTML 대신 안전한 DOM API(textContent)로만 렌더링
+      const cbLabel = createEl("label", "cb-wrap");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = isSel;
+      cbLabel.append(cb, createEl("span", "cb-box"));
 
-      row.innerHTML = `
-        <label class="cb-wrap">
-          <input type="checkbox" ${isSel ? "checked" : ""} />
-          <span class="cb-box"></span>
-        </label>
-        <div class="file-name-cell">
-          ${entry.is_dir ? ICON_FOLDER : ICON_FILE}
-          <span class="entry-name" title="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</span>
-          ${fixTagHtml}
-        </div>
-        <span class="entry-size">${entry.is_dir ? "-" : formatBytes(entry.size)}</span>
-        <span class="status-pill ${entry.status_kind}">${escapeHtml(entry.status_label)}</span>
-      `;
+      const nameCell = createEl("div", "file-name-cell");
+      nameCell.appendChild(createEntryIcon(entry.is_dir));
+      const nameSpan = createEl("span", "entry-name", entry.name);
+      nameSpan.title = String(entry.name);
+      nameCell.appendChild(nameSpan);
 
-      const cb = row.querySelector('input[type="checkbox"]');
+      if (entry.needs_name_fix) {
+        const fixTag = createEl("span", "fix-tag", "✨ 보정 예정");
+        fixTag.title = `전송 시 자동 보정 → ${entry.fixed_name || ""} (${entry.fix_reason || ""})`;
+        nameCell.appendChild(fixTag);
+      }
+
+      const sizeSpan = createEl("span", "entry-size", entry.is_dir ? "-" : formatBytes(entry.size));
+      const safeKind = ALLOWED_STATUS_KINDS.has(entry.status_kind) ? entry.status_kind : "api";
+      const statusSpan = createEl("span", `status-pill ${safeKind}`, entry.status_label);
+
+      row.append(cbLabel, nameCell, sizeSpan, statusSpan);
+
       cb.addEventListener("click", (ev) => {
         ev.stopPropagation();
         if (cb.checked) this.selectedPaths.add(entry.rel_path);
@@ -515,8 +537,13 @@ async function refreshWizardDashboard() {
   try {
     const st = await invoke("wizard_get_status");
     wizardRemotes = new Set(st.remotes);
-    document.getElementById("wizard-cfg-path").innerHTML =
-      `Rclone 설정 파일: <code>${escapeHtml(st.config_path)}</code>`;
+
+    // S-04: 마법사 대시보드/경로 문구도 innerHTML 대신 안전한 DOM 노드로 구성
+    const cfgPathEl = document.getElementById("wizard-cfg-path");
+    cfgPathEl.replaceChildren(
+      document.createTextNode("Rclone 설정 파일: "),
+      createEl("code", "", st.config_path)
+    );
 
     const providers = [
       { title: "Google Drive", prov: "gdrive", remote: "gdrive", list: st.bridges.gdrive || [] },
@@ -525,58 +552,107 @@ async function refreshWizardDashboard() {
     ];
 
     const dash = document.getElementById("wiz-dashboard");
-    dash.innerHTML = providers
-      .map((p) => {
-        const hasApi = wizardRemotes.has(p.remote);
-        const hasBridge = p.list.length > 0;
-        const bridgeNames = p.list.map((b) => b.name).join(", ");
-        let autoLabel = "연결 필요";
-        let autoNone = false;
-        if (p.prov === "icloud") {
-          if (hasBridge) autoLabel = "Mode B";
-          else if (hasApi) autoLabel = "Mode A";
-          else autoNone = true;
-        } else {
-          if (hasApi) autoLabel = "Mode A";
-          else if (hasBridge) autoLabel = "Mode B";
-          else autoNone = true;
-        }
-        return `
-          <div class="dash-card">
-            <div class="dash-top">
-              <span class="dash-name">${p.title}</span>
-              <span class="dash-auto ${autoNone ? "none" : ""}">${autoLabel}</span>
-            </div>
-            <div class="dash-line">
-              <span>Mode A (API)</span>
-              <span class="dash-badge ${hasApi ? "ok" : "warn"}">${hasApi ? `✅ ${p.remote}:` : "⚠️ 미연결"}</span>
-            </div>
-            <div class="dash-line">
-              <span>Mode B (브리지)</span>
-              <span class="dash-badge ${hasBridge ? "ok" : "warn"}" title="${escapeHtml(bridgeNames)}">${hasBridge ? `✅ ${escapeHtml(bridgeNames)}` : "⚠️ 미감지"}</span>
-            </div>
-          </div>`;
-      })
-      .join("");
+    const dashFrag = document.createDocumentFragment();
+    providers.forEach((p) => {
+      const hasApi = wizardRemotes.has(p.remote);
+      const hasBridge = p.list.length > 0;
+      const bridgeNames = p.list.map((b) => b.name).join(", ");
+      let autoLabel = "연결 필요";
+      let autoNone = false;
+      if (p.prov === "icloud") {
+        if (hasBridge) autoLabel = "Mode B";
+        else if (hasApi) autoLabel = "Mode A";
+        else autoNone = true;
+      } else {
+        if (hasApi) autoLabel = "Mode A";
+        else if (hasBridge) autoLabel = "Mode B";
+        else autoNone = true;
+      }
+
+      const card = createEl("div", "dash-card");
+      const top = createEl("div", "dash-top");
+      top.append(
+        createEl("span", "dash-name", p.title),
+        createEl("span", `dash-auto ${autoNone ? "none" : ""}`, autoLabel)
+      );
+
+      const lineA = createEl("div", "dash-line");
+      lineA.append(
+        createEl("span", "", "Mode A (API)"),
+        createEl("span", `dash-badge ${hasApi ? "ok" : "warn"}`, hasApi ? `✅ ${p.remote}:` : "⚠️ 미연결")
+      );
+
+      const lineB = createEl("div", "dash-line");
+      const badgeB = createEl(
+        "span",
+        `dash-badge ${hasBridge ? "ok" : "warn"}`,
+        hasBridge ? `✅ ${bridgeNames}` : "⚠️ 미감지"
+      );
+      badgeB.title = bridgeNames;
+      lineB.append(createEl("span", "", "Mode B (Bridge)"), badgeB);
+
+      card.append(top, lineA, lineB);
+      dashFrag.appendChild(card);
+    });
+    dash.replaceChildren(dashFrag);
 
     // 각 탭 상태 문구 갱신
     const gdList = st.bridges.gdrive || [];
-    document.getElementById("wiz-gd-bridge-info").innerHTML =
-      gdList.length > 0
-        ? `✅ Google Drive 로컬 브리지 감지됨: <strong>${escapeHtml(gdList.map((b) => b.name).join(", "))}</strong>`
-        : `ℹ️ <code>~/Library/CloudStorage/GoogleDrive-*</code> 경로가 감지되지 않았습니다. (Mode A API를 사용 중이라면 설치하지 않아도 됩니다.)`;
+    const gdEl = document.getElementById("wiz-gd-bridge-info");
+    if (gdList.length > 0) {
+      gdEl.replaceChildren(
+        document.createTextNode("✅ Google Drive 로컬 브리지 감지됨: "),
+        createEl("strong", "", gdList.map((b) => b.name).join(", "))
+      );
+    } else {
+      gdEl.replaceChildren(
+        document.createTextNode("ℹ️ "),
+        createEl("code", "", "~/Library/CloudStorage/GoogleDrive-*"),
+        document.createTextNode(" 경로가 감지되지 않았습니다. (Mode A API를 사용 중이라면 설치하지 않아도 됩니다.)")
+      );
+    }
 
     const odList = st.bridges.onedrive || [];
-    document.getElementById("wiz-od-bridge-info").innerHTML =
-      odList.length > 0
-        ? `✅ OneDrive 로컬 브리지 감지됨:<br>${odList.map((b) => `• <strong>${escapeHtml(b.name)}</strong> (<code>${escapeHtml(b.root)}</code>)`).join("<br>")}`
-        : `⚠️ <code>~/Library/CloudStorage/OneDrive-*</code> 경로가 감지되지 않았습니다.<br>OneDrive for Mac을 설치·로그인한 뒤 <strong>[🔄 다시 탐색]</strong>을 눌러주세요.`;
+    const odEl = document.getElementById("wiz-od-bridge-info");
+    if (odList.length > 0) {
+      const nodes = [document.createTextNode("✅ OneDrive 로컬 브리지 감지됨:")];
+      odList.forEach((b) => {
+        nodes.push(
+          document.createElement("br"),
+          document.createTextNode("• "),
+          createEl("strong", "", b.name),
+          document.createTextNode(" ("),
+          createEl("code", "", b.root),
+          document.createTextNode(")")
+        );
+      });
+      odEl.replaceChildren(...nodes);
+    } else {
+      odEl.replaceChildren(
+        document.createTextNode("⚠️ "),
+        createEl("code", "", "~/Library/CloudStorage/OneDrive-*"),
+        document.createTextNode(" 경로가 감지되지 않았습니다."),
+        document.createElement("br"),
+        document.createTextNode("OneDrive for Mac을 설치·로그인한 뒤 "),
+        createEl("strong", "", "[🔄 다시 탐색]"),
+        document.createTextNode("을 눌러주세요.")
+      );
+    }
 
     const icList = st.bridges.icloud || [];
-    document.getElementById("wiz-ic-bridge-info").innerHTML =
-      icList.length > 0
-        ? `✅ iCloud Drive 로컬 브리지 감지됨: <code>${escapeHtml(icList[0].root)}</code>`
-        : `⚠️ <code>~/Library/Mobile Documents/com~apple~CloudDocs</code> 경로를 찾을 수 없습니다. 시스템 설정에서 iCloud Drive를 켜 주세요.`;
+    const icEl = document.getElementById("wiz-ic-bridge-info");
+    if (icList.length > 0) {
+      icEl.replaceChildren(
+        document.createTextNode("✅ iCloud Drive 로컬 브리지 감지됨: "),
+        createEl("code", "", icList[0].root)
+      );
+    } else {
+      icEl.replaceChildren(
+        document.createTextNode("⚠️ "),
+        createEl("code", "", "~/Library/Mobile Documents/com~apple~CloudDocs"),
+        document.createTextNode(" 경로를 찾을 수 없습니다. 시스템 설정에서 iCloud Drive를 켜 주세요.")
+      );
+    }
   } catch (e) {
     appendLogLine(wizLog, `⚠️ 대시보드 갱신 실패: ${e}`);
   }
@@ -843,6 +919,7 @@ async function setupListeners() {
 }
 
 async function bootstrap() {
+  document.getElementById("chk-force-evict").checked = false;
   bindEvents();
   await setupListeners();
 

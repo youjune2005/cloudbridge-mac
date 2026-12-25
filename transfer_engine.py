@@ -11,6 +11,38 @@ from rclone_client import RcloneClient, join_fs_path
 GB = 1024 ** 3
 
 
+def _validate_rel_path(path: str, allow_empty: bool = False) -> str:
+    if not path:
+        if allow_empty:
+            return ""
+        raise ValueError("경로가 비어 있습니다.")
+    if path.startswith("/") or "\\" in path:
+        raise ValueError("허용되지 않은 절대 경로 또는 역슬래시가 포함되어 있습니다.")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        raise ValueError("경로에 허용되지 않은 제어 문자가 포함되어 있습니다.")
+    parts = [p for p in path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"경로 순회 시퀀스가 차단되었습니다: {path}")
+    if not parts and not allow_empty:
+        raise ValueError("유효한 경로가 아닙니다.")
+    return "/".join(parts)
+
+
+def _safe_local_path(local_root: Path, rel_path: str) -> Path:
+    clean = _validate_rel_path(rel_path, allow_empty=False)
+    root_real = local_root.resolve()
+    cur = root_real
+    for seg in clean.split("/"):
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"보안상 심볼릭 링크 경로는 허용되지 않습니다: {cur}")
+    try:
+        cur.resolve(strict=False).relative_to(root_real)
+    except ValueError as e:
+        raise ValueError("로컬 브리지 범위를 벗어난 경로가 차단되었습니다.") from e
+    return cur
+
+
 @dataclass
 class CloudEndpoint:
     key: str
@@ -95,14 +127,14 @@ class TransferEngine:
     def _resolve_repaired_dst(
         self, dst_prefix: str, raw_sub: str, fix_enabled: bool, used_dsts: set[str]
     ) -> str:
-        clean_sub = raw_sub.strip("/")
+        clean_sub = _validate_rel_path(raw_sub, allow_empty=False)
         if fix_enabled:
             res = filename_fix.fix_rel_path(clean_sub)
             if res.changed:
                 self.log(
                     f"  ✨ 파일명 자동 보정: '{clean_sub}' → '{res.fixed}' ({', '.join(res.reasons)})"
                 )
-            final_sub = res.fixed
+            final_sub = _validate_rel_path(res.fixed, allow_empty=False)
         else:
             final_sub = clean_sub
         combined = f"{dst_prefix}/{final_sub}".strip("/") if dst_prefix else final_sub
@@ -166,6 +198,14 @@ class TransferEngine:
     ) -> None:
         self.cancel_event.clear()
         op_name = "이동" if move else "복사"
+        dst_prefix = _validate_rel_path(dst_dir, allow_empty=True)
+        for item in items:
+            if "/" in item.name or "\\" in item.name:
+                raise ValueError(f"허용되지 않은 파일명입니다: {item.name}")
+            clean_src = _validate_rel_path(item.rel_path, allow_empty=False)
+            cand_dst = f"{dst_prefix}/{item.name}" if dst_prefix else item.name
+            if src.fs.rstrip("/") == dst.fs.rstrip("/") and clean_src == cand_dst.strip("/"):
+                raise ValueError("출발지와 도착지 경로가 동일합니다. 다른 폴더나 드라이브를 선택해 주세요.")
         self.log(f"🚀 [{src.label} → {dst.label}] {len(items)}개 항목 {op_name} 시작")
 
         if (not src.is_local_bridge and not dst.is_local_bridge) or (
@@ -365,7 +405,7 @@ class TransferEngine:
             if src.is_local_bridge and not dst.is_local_bridge:
                 assert src.local_root is not None
                 for task in batch:
-                    src_local = src.local_root / task.src_rel
+                    src_local = _safe_local_path(src.local_root, task.src_rel)
                     was_local = macos_bridge.is_downloaded_locally(src_local)
 
                     self.progress(done, total, f"업로드 중: {src_local.name}")
@@ -388,10 +428,14 @@ class TransferEngine:
             written_records: list[tuple[FileTask, Path, Optional[Path], bool]] = []
 
             for task in batch:
-                src_local = (src.local_root / task.src_rel) if (src.is_local_bridge and src.local_root) else None
+                src_local = (
+                    _safe_local_path(src.local_root, task.src_rel)
+                    if (src.is_local_bridge and src.local_root)
+                    else None
+                )
                 was_src_local = macos_bridge.is_downloaded_locally(src_local) if src_local else True
 
-                dst_local = dst.local_root / task.dst_rel
+                dst_local = _safe_local_path(dst.local_root, task.dst_rel)
                 dst_local.parent.mkdir(parents=True, exist_ok=True)
 
                 self.progress(done, total, f"로컬 브리지 수신 중: {dst_local.name}")

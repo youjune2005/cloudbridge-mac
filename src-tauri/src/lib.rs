@@ -1,6 +1,7 @@
 mod filename_fix;
 mod macos_bridge;
 mod rclone;
+mod security;
 mod setup;
 mod transfer;
 
@@ -8,7 +9,6 @@ use rclone::RcloneClient;
 use serde::{Deserialize, Serialize};
 use setup::{ICloudStepResponse, WizardController, WizardStatus};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -123,7 +123,7 @@ async fn get_endpoints(
                 endpoints.push(CloudEndpoint {
                     key: format!("{prov}:bridge:{}", b.name),
                     provider: prov.to_string(),
-                    label: format!("{} (Mode B: 브리지)", b.name),
+                    label: format!("{} (Mode B: Bridge)", b.name),
                     fs: b.root.clone(),
                     is_local_bridge: true,
                     local_root: Some(b.root.clone()),
@@ -167,7 +167,31 @@ async fn list_directory(
     local_root: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<DirEntryDto>, String> {
-    let mut raw = state.rclone.list_dir(&fs, &remote, false).await?;
+    // S-02: IPC로 전달된 엔드포인트 및 상대 경로 검증
+    let clean_remote = security::validate_rel_path(&remote, true)?;
+    let registered_remotes: HashSet<String> = state
+        .rclone
+        .list_remotes()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.trim_end_matches(':').to_string())
+        .collect();
+    let bridges = macos_bridge::discover_local_bridges()
+        .await
+        .unwrap_or_default();
+    let req_ep = CloudEndpoint {
+        key: String::new(),
+        provider: String::new(),
+        label: String::new(),
+        fs: fs.clone(),
+        is_local_bridge,
+        local_root: local_root.clone(),
+        api_fallback_fs: None,
+    };
+    security::validate_endpoint(&req_ep, &registered_remotes, &bridges, false)?;
+
+    let mut raw = state.rclone.list_dir(&fs, &clean_remote, false).await?;
     raw.sort_by(|a, b| {
         let a_dir = a.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
         let b_dir = b.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -184,7 +208,6 @@ async fn list_directory(
         (!a_dir, a_name).cmp(&(!b_dir, b_name))
     });
 
-    let clean_remote = remote.trim_matches('/');
     let mut visible = Vec::new();
     let mut local_paths = Vec::new();
 
@@ -197,6 +220,9 @@ async fn list_directory(
         if name.is_empty() || name.starts_with('.') {
             continue;
         }
+        if security::validate_single_name(&name).is_err() {
+            continue;
+        }
         let is_dir = e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
         let size = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
         let rel_path = if clean_remote.is_empty() {
@@ -206,9 +232,11 @@ async fn list_directory(
         };
 
         let full_local = if !is_dir && is_local_bridge {
-            local_root
-                .as_deref()
-                .map(|root| PathBuf::from(root).join(&rel_path).to_string_lossy().to_string())
+            local_root.as_deref().and_then(|root| {
+                security::resolve_safe_local_path(root, &rel_path, false)
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
         } else {
             None
         };
@@ -272,7 +300,12 @@ async fn get_disk_free() -> u64 {
 
 #[tauri::command]
 async fn open_in_finder(path: String) -> Result<(), String> {
-    macos_bridge::open_in_finder(&path).await
+    // S-02 & S-05: 허용된 로컬 브리지 내부의 실제 디렉터리만 Finder로 열기 허용
+    let bridges = macos_bridge::discover_local_bridges()
+        .await
+        .unwrap_or_default();
+    let safe_dir = security::validate_open_finder_target(&path, &bridges)?;
+    macos_bridge::open_in_finder(&safe_dir.to_string_lossy()).await
 }
 
 #[tauri::command]
@@ -282,11 +315,10 @@ async fn open_icloud_settings() -> Result<(), String> {
 
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("허용되지 않은 URL 형식입니다.".to_string());
-    }
+    // S-03: 허용된 공식 문서 URL 화이트리스트만 열기 허용 + '--'로 플래그 주입 차단
+    let allowed = security::validate_external_url(&url)?;
     Command::new("/usr/bin/open")
-        .arg(&url)
+        .args(["--", allowed])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -303,6 +335,35 @@ async fn start_transfer(
     if req.items.is_empty() {
         return Err("전송할 파일 또는 폴더를 먼저 선택해 주세요.".to_string());
     }
+
+    // S-02 & S-07: 출발지/도착지 엔드포인트, 경로 순회, 동일 경로 자기 덮어쓰기 검증
+    let registered_remotes: HashSet<String> = state
+        .rclone
+        .list_remotes()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.trim_end_matches(':').to_string())
+        .collect();
+    let bridges = macos_bridge::discover_local_bridges()
+        .await
+        .unwrap_or_default();
+    security::validate_endpoint(&req.src, &registered_remotes, &bridges, true)?;
+    security::validate_endpoint(&req.dst, &registered_remotes, &bridges, true)?;
+    let clean_dst_dir = security::validate_rel_path(&req.dst_dir, true)?;
+    for item in &req.items {
+        security::validate_single_name(&item.name)?;
+        let clean_src_rel = security::validate_rel_path(&item.rel_path, false)?;
+        let candidate_dst = if clean_dst_dir.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{clean_dst_dir}/{}", item.name)
+        };
+        if security::is_same_destination(&req.src.fs, &clean_src_rel, &req.dst.fs, &candidate_dst) {
+            return Err("출발지와 도착지 경로가 동일합니다. 다른 폴더나 다른 드라이브를 선택해 주세요.".to_string());
+        }
+    }
+
     if state
         .transfer
         .running
@@ -338,28 +399,48 @@ async fn wizard_connect_gdrive(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let cid = client_id.unwrap_or_default().trim().to_string();
-    let csec = client_secret.unwrap_or_default().trim().to_string();
+    let cid = security::validate_wizard_input(
+        client_id.unwrap_or_default().trim(),
+        "Client ID",
+        true,
+    )?;
+    let csec = security::validate_wizard_input(
+        client_secret.unwrap_or_default().trim(),
+        "Client Secret",
+        false,
+    )?;
     if cid.is_empty() != csec.is_empty() {
         return Err("개인 Client ID와 Client Secret은 둘 다 입력하거나 둘 다 비워 주세요.".to_string());
     }
 
-    let mut args = vec![
-        "config".into(),
-        "create".into(),
-        "gdrive".into(),
-        "drive".into(),
-        "scope=drive".into(),
-        "team_drive=".into(),
-        "config_is_local=true".into(),
-    ];
-    if !cid.is_empty() {
-        args.push(format!("client_id={cid}"));
-        args.push(format!("client_secret={csec}"));
+    // S-06: 마법사 동시 실행 잠금
+    state.wizard.try_acquire()?;
+
+    let args: Vec<String> = if !cid.is_empty() {
+        // S-01: client_secret이 ps 인자에 노출되지 않도록 JSON-RPC로 선저장 후 OAuth만 갱신
+        if let Err(e) = setup::prepare_gdrive_credentials(&state.rclone, &cid, &csec).await {
+            state.wizard.release();
+            return Err(e);
+        }
+        vec![
+            "config".into(),
+            "update".into(),
+            "gdrive".into(),
+            "config_is_local=true".into(),
+        ]
     } else {
-        // rclone v1.76+ 공용 client_id 프롬프트 기본값이 false이므로 명시적으로 true 전달
-        args.push("config_shared_client_id=true".into());
-    }
+        vec![
+            "config".into(),
+            "create".into(),
+            "gdrive".into(),
+            "drive".into(),
+            "scope=drive".into(),
+            "team_drive=".into(),
+            "config_is_local=true".into(),
+            // rclone v1.76+ 공용 client_id 프롬프트 기본값이 false이므로 명시적으로 true 전달
+            "config_shared_client_id=true".into(),
+        ]
+    };
 
     let rclone = state.rclone.clone();
     let ctrl = state.wizard.clone();
@@ -378,6 +459,7 @@ async fn wizard_connect_gdrive(
 
 #[tauri::command]
 async fn wizard_connect_onedrive(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.wizard.try_acquire()?;
     let args = vec![
         "config".into(),
         "create".into(),
@@ -409,7 +491,8 @@ async fn wizard_icloud_step(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ICloudStepResponse, String> {
-    setup::run_icloud_step(
+    state.wizard.try_acquire()?;
+    let res = setup::run_icloud_step(
         &app,
         &state.rclone,
         apple_id,
@@ -417,14 +500,18 @@ async fn wizard_icloud_step(
         continue_state,
         continue_result,
     )
-    .await
+    .await;
+    state.wizard.release();
+    res
 }
 
 #[tauri::command]
 async fn wizard_test_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.wizard.try_acquire()?;
     let rclone = state.rclone.clone();
+    let ctrl = state.wizard.clone();
     tokio::spawn(async move {
-        setup::run_test_all(app, rclone).await;
+        setup::run_test_all(app, rclone, ctrl).await;
     });
     Ok(())
 }
@@ -468,7 +555,27 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let rclone_bg = rclone.clone();
+            let rclone_sig = rclone.clone();
             let transfer_bg = transfer_ctrl.clone();
+
+            // S-01: SIGTERM/SIGINT 수신 시 rclone rcd를 정상 종료해 고아 데몬 잔존 방지
+            tauri::async_runtime::spawn(async move {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = match signal(SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let mut sigint = match signal(SignalKind::interrupt()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                tokio::select! {
+                    _ = sigterm.recv() => {},
+                    _ = sigint.recv() => {},
+                }
+                rclone_sig.shutdown().await;
+                std::process::exit(0);
+            });
 
             tauri::async_runtime::spawn(async move {
                 let mut tick: u64 = 0;

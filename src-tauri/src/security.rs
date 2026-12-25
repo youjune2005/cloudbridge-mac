@@ -1,0 +1,366 @@
+use crate::macos_bridge::DiscoverResponse;
+use crate::transfer::CloudEndpoint;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+const ALLOWED_EXTERNAL_URLS: [&str; 2] = [
+    "https://rclone.org/drive/#making-your-own-client-id",
+    "https://www.microsoft.com/microsoft-365/onedrive/download",
+];
+
+const KNOWN_API_REMOTES: [&str; 3] = ["gdrive:", "onedrive:", "iclouddrive:"];
+
+/// S-02: 상대 경로에서 경로 순회(`..`, `.`), 선행 `/`, `\`, 제어문자, NULL 바이트를 차단합니다.
+pub fn validate_rel_path(path: &str, allow_empty: bool) -> Result<String, String> {
+    if path.is_empty() {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err("경로가 비어 있습니다.".to_string())
+        };
+    }
+
+    if path.starts_with('/') || path.contains('\\') {
+        return Err("허용되지 않은 절대 경로 또는 역슬래시가 포함되어 있습니다.".to_string());
+    }
+
+    if path
+        .chars()
+        .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{007F}')
+    {
+        return Err("경로에 허용되지 않은 제어 문자가 포함되어 있습니다.".to_string());
+    }
+
+    let mut clean_segments = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("경로 순회 시퀀스('{seg}')는 허용되지 않습니다."));
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() && !allow_empty {
+        return Err("유효한 경로 세그먼트가 없습니다.".to_string());
+    }
+
+    Ok(clean_segments.join("/"))
+}
+
+/// S-02: 단일 파일/폴더명 검증 (경로 구분자 `/` 포함 금지)
+pub fn validate_single_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return Err("파일 또는 폴더 이름에 경로 구분자를 포함할 수 없습니다.".to_string());
+    }
+    validate_rel_path(name, false)
+}
+
+/// S-03: 허용된 공식 안내 URL 화이트리스트만 열기 허용
+pub fn validate_external_url(url: &str) -> Result<&'static str, String> {
+    let trimmed = url.trim();
+    ALLOWED_EXTERNAL_URLS
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == trimmed)
+        .ok_or_else(|| "허용되지 않은 외부 URL입니다.".to_string())
+}
+
+/// S-03: 마법사 입력값에서 개행/제어문자 및 (옵션) 선행 하이픈 플래그 주입 차단
+pub fn validate_wizard_input(
+    value: &str,
+    field_name: &str,
+    disallow_leading_dash: bool,
+) -> Result<String, String> {
+    if value
+        .chars()
+        .any(|c| c == '\0' || c == '\r' || c == '\n' || (c as u32) < 0x20 || c == '\u{007F}')
+    {
+        return Err(format!("{field_name}에 허용되지 않은 제어 문자가 포함되어 있습니다."));
+    }
+    if disallow_leading_dash && value.trim_start().starts_with('-') {
+        return Err(format!("{field_name}은 '-'로 시작할 수 없습니다."));
+    }
+    Ok(value.to_string())
+}
+
+/// S-02 & S-05: 로컬 브리지 경로가 허용된 루트 하위에 존재하며 심볼릭 링크 탈출이 없는지 검증
+pub fn resolve_safe_local_path(
+    local_root: &str,
+    rel_path: &str,
+    allow_root: bool,
+) -> Result<PathBuf, String> {
+    let clean_rel = validate_rel_path(rel_path, allow_root)?;
+    let root_path = Path::new(local_root);
+    let canonical_root = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("로컬 브리지 루트 경로 확인 실패: {e}"))?;
+
+    if clean_rel.is_empty() {
+        return Ok(canonical_root);
+    }
+
+    let mut cur = canonical_root.clone();
+    for comp in Path::new(&clean_rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                // 이미 존재하는 경로 구성요소 중 심볼릭 링크가 있으면 탈출 위험으로 차단
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "보안상 심볼릭 링크 경로는 허용되지 않습니다: {}",
+                            cur.display()
+                        ));
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        if !canon.starts_with(&canonical_root) {
+                            return Err("로컬 브리지 범위를 벗어난 경로가 감지되었습니다.".to_string());
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err("허용되지 않은 경로 구성요소가 포함되어 있습니다.".to_string());
+            }
+        }
+    }
+
+    if !cur.starts_with(&canonical_root) {
+        return Err("로컬 브리지 범위를 벗어난 경로입니다.".to_string());
+    }
+
+    Ok(cur)
+}
+
+fn authorized_bridge_roots(bridges: &DiscoverResponse) -> Vec<PathBuf> {
+    bridges
+        .gdrive
+        .iter()
+        .chain(bridges.onedrive.iter())
+        .chain(bridges.icloud.iter())
+        .filter_map(|b| std::fs::canonicalize(&b.root).ok())
+        .collect()
+}
+
+/// S-02: IPC로 전달된 엔드포인트가 실제 등록된 리모트 또는 탐지된 로컬 브리지인지 검증
+pub fn validate_endpoint(
+    ep: &CloudEndpoint,
+    registered_remotes: &HashSet<String>,
+    bridges: &DiscoverResponse,
+    require_configured_remote: bool,
+) -> Result<(), String> {
+    if ep.is_local_bridge {
+        let root_str = ep
+            .local_root
+            .as_deref()
+            .ok_or_else(|| "로컬 브리지 루트 경로가 누락되었습니다.".to_string())?;
+        if ep.fs != root_str {
+            return Err("로컬 브리지 경로가 일치하지 않습니다.".to_string());
+        }
+        let canon = std::fs::canonicalize(root_str)
+            .map_err(|_| "유효하지 않은 로컬 브리지 경로입니다.".to_string())?;
+        let allowed = authorized_bridge_roots(bridges);
+        if !allowed.iter().any(|r| r == &canon) {
+            return Err("허용되지 않은 로컬 브리지 경로입니다.".to_string());
+        }
+        if let Some(fb) = &ep.api_fallback_fs {
+            let clean = fb.trim_end_matches(':');
+            if !fb.ends_with(':') || !registered_remotes.contains(clean) {
+                return Err("유효하지 않은 Mode A 우회 리모트입니다.".to_string());
+            }
+        }
+        Ok(())
+    } else {
+        if ep.local_root.is_some() {
+            return Err("Mode A 엔드포인트에는 local_root를 지정할 수 없습니다.".to_string());
+        }
+        if !ep.fs.ends_with(':') || ep.fs.contains('/') || ep.fs.contains("..") {
+            return Err("허용되지 않은 Rclone 리모트 형식입니다.".to_string());
+        }
+        let remote_name = ep.fs.trim_end_matches(':');
+        if registered_remotes.contains(remote_name) {
+            return Ok(());
+        }
+        if !require_configured_remote && KNOWN_API_REMOTES.contains(&ep.fs.as_str()) {
+            return Ok(());
+        }
+        Err(format!("등록되지 않은 Rclone 리모트입니다: {}", ep.fs))
+    }
+}
+
+/// S-02 & S-05: Finder 열기 대상을 허용된 로컬 브리지(또는 ~/Library/CloudStorage) 내부의 실제 디렉터리로 제한
+pub fn validate_open_finder_target(
+    path: &str,
+    bridges: &DiscoverResponse,
+) -> Result<PathBuf, String> {
+    if path.trim().is_empty()
+        || path
+            .chars()
+            .any(|c| c == '\0' || (c as u32) < 0x20 || c == '\u{007F}')
+    {
+        return Err("유효하지 않은 폴더 경로입니다.".to_string());
+    }
+
+    let raw_meta = std::fs::symlink_metadata(path)
+        .map_err(|_| "존재하지 않는 폴더 경로입니다.".to_string())?;
+    if raw_meta.file_type().is_symlink() {
+        return Err("보안상 심볼릭 링크는 Finder로 열 수 없습니다.".to_string());
+    }
+    if !raw_meta.is_dir() {
+        return Err("Finder 열기는 디렉터리만 허용됩니다.".to_string());
+    }
+
+    let canon = std::fs::canonicalize(path)
+        .map_err(|_| "폴더 경로 정규화에 실패했습니다.".to_string())?;
+
+    let mut allowed_roots = authorized_bridge_roots(bridges);
+    if let Ok(home) = std::env::var("HOME") {
+        let cs = PathBuf::from(home).join("Library").join("CloudStorage");
+        if let Ok(cs_canon) = std::fs::canonicalize(cs) {
+            allowed_roots.push(cs_canon);
+        }
+    }
+
+    if allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        Ok(canon)
+    } else {
+        Err("허용된 클라우드 로컬 브리지 외부 경로는 열 수 없습니다.".to_string())
+    }
+}
+
+/// S-07: 동일 드라이브·동일 경로 자기 덮어쓰기/자기 이동 방지
+pub fn is_same_destination(src_fs: &str, src_rel: &str, dst_fs: &str, dst_rel: &str) -> bool {
+    src_fs.trim_end_matches('/') == dst_fs.trim_end_matches('/')
+        && src_rel.trim_matches('/') == dst_rel.trim_matches('/')
+}
+
+/// S-01: 로그 출력에서 실수로 노출될 수 있는 비밀 값 패턴 마스킹
+pub fn redact_secret_line(line: &str) -> String {
+    let mut out = line.to_string();
+    for key in ["password=", "client_secret=", "--rc-pass "] {
+        if let Some(pos) = out.find(key) {
+            let val_start = pos + key.len();
+            let val_end = out[val_start..]
+                .find(char::is_whitespace)
+                .map(|o| val_start + o)
+                .unwrap_or(out.len());
+            out.replace_range(val_start..val_end, "[REDACTED]");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn test_s02_blocks_path_traversal_and_absolute_paths() {
+        assert!(validate_rel_path("../.zshrc", false).is_err());
+        assert!(validate_rel_path("folder/../../etc/passwd", false).is_err());
+        assert!(validate_rel_path("/etc/passwd", false).is_err());
+        assert!(validate_rel_path("a\\b", false).is_err());
+        assert!(validate_rel_path("foo/./bar", false).is_err());
+        assert!(validate_rel_path("bad\0name", false).is_err());
+        assert_eq!(validate_rel_path("정상폴더/파일.pdf", false).unwrap(), "정상폴더/파일.pdf");
+        assert_eq!(validate_rel_path("", true).unwrap(), "");
+        assert!(validate_single_name("a/b").is_err());
+        assert!(validate_single_name("..").is_err());
+    }
+
+    #[test]
+    fn test_s03_external_url_allowlist() {
+        assert!(validate_external_url("https://rclone.org/drive/#making-your-own-client-id").is_ok());
+        assert!(validate_external_url("https://www.microsoft.com/microsoft-365/onedrive/download").is_ok());
+        assert!(validate_external_url("https://evil.example.com/phish").is_err());
+        assert!(validate_external_url("file:///Applications/Calculator.app").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn test_s03_wizard_input_validation() {
+        assert!(validate_wizard_input("normal_client_id", "Client ID", true).is_ok());
+        assert!(validate_wizard_input("--config=/tmp/evil", "Client ID", true).is_err());
+        assert!(validate_wizard_input("id\n[evil]\ntype=local", "Client ID", true).is_err());
+        assert!(validate_wizard_input("pass\r\nword", "비밀번호", false).is_err());
+    }
+
+    #[test]
+    fn test_s05_blocks_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("cb_sec_test_{}", std::process::id()));
+        let root = base.join("bridge");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let link = root.join("evil_link");
+        symlink(&outside, &link).unwrap();
+
+        let res = resolve_safe_local_path(&root.to_string_lossy(), "evil_link/secret.txt", false);
+        assert!(res.is_err(), "Symlink escape must be blocked");
+
+        let ok = resolve_safe_local_path(&root.to_string_lossy(), "safe_dir/doc.txt", false);
+        assert!(ok.is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_s02_endpoint_validation_blocks_arbitrary_fs() {
+        let mut remotes = HashSet::new();
+        remotes.insert("gdrive".to_string());
+        let bridges = DiscoverResponse::default();
+
+        let evil_local = CloudEndpoint {
+            key: "evil".into(),
+            provider: "icloud".into(),
+            label: "Evil".into(),
+            fs: "/Users/someone/.ssh".into(),
+            is_local_bridge: true,
+            local_root: Some("/Users/someone/.ssh".into()),
+            api_fallback_fs: None,
+        };
+        assert!(validate_endpoint(&evil_local, &remotes, &bridges, true).is_err());
+
+        let evil_api = CloudEndpoint {
+            key: "evil2".into(),
+            provider: "gdrive".into(),
+            label: "Evil2".into(),
+            fs: "/etc/".into(),
+            is_local_bridge: false,
+            local_root: None,
+            api_fallback_fs: None,
+        };
+        assert!(validate_endpoint(&evil_api, &remotes, &bridges, true).is_err());
+
+        let good_api = CloudEndpoint {
+            key: "gdrive:api".into(),
+            provider: "gdrive".into(),
+            label: "Google Drive".into(),
+            fs: "gdrive:".into(),
+            is_local_bridge: false,
+            local_root: None,
+            api_fallback_fs: Some("gdrive:".into()),
+        };
+        assert!(validate_endpoint(&good_api, &remotes, &bridges, true).is_ok());
+    }
+
+    #[test]
+    fn test_s01_redact_secrets_in_logs() {
+        let raw = "cmd failed: password=mySuperSecret123 client_secret=abc_xyz";
+        let clean = redact_secret_line(raw);
+        assert!(!clean.contains("mySuperSecret123"));
+        assert!(!clean.contains("abc_xyz"));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_s07_same_destination_guard() {
+        assert!(is_same_destination("gdrive:", "a/b.txt", "gdrive:", "/a/b.txt"));
+        assert!(!is_same_destination("gdrive:", "a/b.txt", "gdrive:", "a/c.txt"));
+        assert!(!is_same_destination("gdrive:", "a/b.txt", "onedrive:", "a/b.txt"));
+    }
+}
