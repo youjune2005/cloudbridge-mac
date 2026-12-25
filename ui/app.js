@@ -184,8 +184,6 @@ class CloudPaneController {
     this.selectedInfoEl = document.getElementById(`${side}-selected-info`);
     this.calcSizeBtn = document.getElementById(`${side}-calc-size`);
     this.mkdirBtn = document.getElementById(`${side}-mkdir`);
-    this.renameBtn = document.getElementById(`${side}-rename`);
-    this.deleteBtn = document.getElementById(`${side}-delete`);
 
     this.selectEl.addEventListener("change", () => this.onEndpointChange());
     this.upBtn.addEventListener("click", () => this.goUp());
@@ -195,8 +193,6 @@ class CloudPaneController {
     this.selectAllEl.addEventListener("change", () => this.toggleSelectAll());
     this.calcSizeBtn.addEventListener("click", () => this.calculateSelectedSize());
     this.mkdirBtn.addEventListener("click", () => this.createFolderInCurrent());
-    this.renameBtn.addEventListener("click", () => this.renameSelectedItem());
-    this.deleteBtn.addEventListener("click", () => this.deleteSelectedItems());
   }
 
   async reloadEndpoints(endpoints, preferProvider = null, preservePathIfSame = false) {
@@ -659,25 +655,10 @@ class CloudPaneController {
     const selected = this.getSelectedItems();
     const hiddenSelected = this.getHiddenSelectedCount();
 
-    this.renameBtn.disabled = isTransferring || selected.length !== 1;
-    this.deleteBtn.disabled = isTransferring || selected.length === 0;
     this.mkdirBtn.disabled = isTransferring || !this.currentEndpoint;
-
-    // UI-9: 비활성 이유를 툴팁으로 명확히 안내
-    if (isTransferring) {
-      this.renameBtn.title = "전송 중에는 이름을 바꿀 수 없습니다";
-      this.deleteBtn.title = "전송 중에는 삭제할 수 없습니다";
-    } else if (selected.length === 0) {
-      this.renameBtn.title = "항목을 하나 선택하면 이름을 바꿀 수 있습니다";
-      this.deleteBtn.title = "삭제할 항목을 먼저 선택해 주세요";
-    } else if (selected.length > 1) {
-      this.renameBtn.title = "이름 변경은 항목을 하나만 선택했을 때 사용할 수 있습니다";
-      this.deleteBtn.title = `선택한 ${selected.length}개 항목 삭제 (클라우드 원본 삭제)`;
-    } else {
-      const shownName = selected[0].display_name || selected[0].name;
-      this.renameBtn.title = `'${shownName}' 이름 변경`;
-      this.deleteBtn.title = `'${shownName}' 삭제 (클라우드 원본 삭제)`;
-    }
+    this.mkdirBtn.title = isTransferring
+      ? "전송 중에는 폴더를 만들 수 없습니다"
+      : "현재 폴더에 새 폴더 만들기";
 
     const hiddenSuffix = hiddenSelected > 0 ? ` · 필터로 숨김 ${hiddenSelected}개(전송 제외)` : "";
     if (selected.length === 0) {
@@ -790,71 +771,6 @@ class CloudPaneController {
       this.syncRowSelectionUI();
     } catch (e) {
       showToast(`폴더 생성 실패: ${e}`, "err");
-    }
-  }
-
-  async renameSelectedItem() {
-    const selected = this.getSelectedItems();
-    if (!this.currentEndpoint || selected.length !== 1 || isTransferring) return;
-    const item = selected[0];
-    const newName = await showPrompt(
-      "이름 변경",
-      `'${item.name}'의 새 이름을 입력해 주세요.`,
-      item.name
-    );
-    if (newName === null || !newName.trim() || newName.trim() === item.name) return;
-    const trimmed = newName.trim();
-    try {
-      await invoke("rename_item", {
-        ep: this.currentEndpoint,
-        relPath: item.rel_path,
-        isDir: item.is_dir,
-        newName: trimmed,
-      });
-      const slashIdx = item.rel_path.lastIndexOf("/");
-      const newRel = slashIdx >= 0 ? `${item.rel_path.slice(0, slashIdx)}/${trimmed}` : trimmed;
-      appendLogLine(logConsole, `✏️ 이름 변경: '${item.name}' → '${trimmed}'`);
-      showToast(`이름을 '${trimmed}'(으)로 변경했습니다.`, "ok");
-      // UI-5: 이름 변경 후에도 변경된 항목을 선택 상태로 유지
-      await this.refreshQuiet();
-      this.selectedPaths.clear();
-      this.selectedPaths.add(newRel);
-      this.syncRowSelectionUI();
-    } catch (e) {
-      showToast(`이름 변경 실패: ${e}`, "err");
-    }
-  }
-
-  async deleteSelectedItems() {
-    const selected = this.getSelectedItems();
-    if (!this.currentEndpoint || selected.length === 0 || isTransferring) return;
-    const hasDir = selected.some((it) => it.is_dir);
-    const preview = selected.slice(0, 6).map((it) => `• ${it.name}${it.is_dir ? " (폴더)" : ""}`).join("\n");
-    const extra = selected.length > 6 ? `\n… 외 ${selected.length - 6}개` : "";
-    const loc = `${this.currentEndpoint.label} /${this.currentPath || "(루트)"}`;
-    const dirWarn = hasDir
-      ? "\n⚠️ 폴더를 삭제하면 내부의 모든 하위 파일과 폴더도 함께 삭제됩니다."
-      : "";
-    const ok = await showConfirm(
-      "클라우드 항목 삭제",
-      `대상 위치: ${loc}\n\n선택한 ${selected.length}개 항목을 삭제할까요?\n(로컬 캐시 비우기가 아니라 실제 클라우드 항목이 삭제됩니다.)${dirWarn}\n\n${preview}${extra}`,
-      {
-        confirmText: "클라우드에서 삭제",
-        cancelText: "취소",
-        danger: true,
-      }
-    );
-    if (!ok) return;
-    try {
-      const cnt = await invoke("delete_items", {
-        ep: this.currentEndpoint,
-        items: selected.map(({ name, rel_path, is_dir, size }) => ({ name, rel_path, is_dir, size })),
-      });
-      appendLogLine(logConsole, `🗑️ 항목 삭제 완료: ${this.currentEndpoint.label} (${cnt}개)`);
-      showToast(`${cnt}개 항목을 삭제했습니다.`, "ok");
-      await this.refresh();
-    } catch (e) {
-      showToast(`삭제 실패: ${e}`, "err");
     }
   }
 
@@ -2175,6 +2091,28 @@ function bindEvents() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeMorePopover();
   });
+
+  // 상단 바·가드 리본이 아주 좁은 창에서 가로 스크롤될 때 마우스 휠로도 좌우 스크롤 지원
+  document
+    .querySelectorAll(".mode-strip, .topbar-actions, .guard-controls, .guard-status")
+    .forEach((strip) => {
+      strip.addEventListener(
+        "wheel",
+        (ev) => {
+          if (strip.scrollWidth <= strip.clientWidth) return;
+          if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+            ev.preventDefault();
+            strip.scrollLeft += ev.deltaY;
+          }
+        },
+        { passive: false }
+      );
+      if (strip.classList.contains("guard-controls")) {
+        strip.addEventListener("scroll", () => {
+          if (!morePop.classList.contains("hidden")) positionMorePopover();
+        });
+      }
+    });
 
   document.getElementById("chk-show-hidden").addEventListener("change", () => {
     leftPane.refreshQuiet();

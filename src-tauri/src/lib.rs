@@ -1077,98 +1077,6 @@ async fn create_folder(
 }
 
 #[tauri::command]
-async fn rename_item(
-    ep: CloudEndpoint,
-    rel_path: String,
-    is_dir: bool,
-    new_name: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
-    let clean_src = security::validate_rel_path(&rel_path, false)?;
-    if ep.is_local_bridge && (clean_src == "Desktop" || clean_src == "Documents") {
-        return Err("iCloud 연결 폴더(Desktop/Documents) 자체의 이름은 변경할 수 없습니다.".to_string());
-    }
-    let clean_new = security::validate_single_name(new_name.trim())?;
-    let clean_dst = match clean_src.rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{clean_new}"),
-        None => clean_new,
-    };
-    if clean_src == clean_dst {
-        return Ok(());
-    }
-    if ep.is_local_bridge {
-        if let Some(root) = ep.local_root.as_deref() {
-            let _ = security::resolve_safe_local_path(root, &clean_src, false)?;
-            let _ = security::resolve_safe_local_path(root, &clean_dst, false)?;
-        }
-    }
-    let (eff_src_fs, eff_src_rel) =
-        security::resolve_bridge_rclone_target(&ep.fs, ep.is_local_bridge, &clean_src);
-    let (eff_dst_fs, eff_dst_rel) =
-        security::resolve_bridge_rclone_target(&ep.fs, ep.is_local_bridge, &clean_dst);
-
-    // 파일뿐만 아니라 기존 폴더와의 이름 충돌(병합 덮어쓰기)도 stat_any로 차단
-    if state
-        .rclone
-        .stat_any(&eff_dst_fs, &eff_dst_rel)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return Err("같은 이름의 파일 또는 폴더가 이미 존재합니다.".to_string());
-    }
-
-    let jobid = if is_dir {
-        let src_full = rclone::join_fs_path(&eff_src_fs, &eff_src_rel);
-        let dst_full = rclone::join_fs_path(&eff_dst_fs, &eff_dst_rel);
-        state.rclone.move_dir(&src_full, &dst_full).await?
-    } else {
-        state
-            .rclone
-            .move_file(&eff_src_fs, &eff_src_rel, &eff_dst_fs, &eff_dst_rel)
-            .await?
-    };
-    state.rclone.wait_job_simple(jobid, 60).await
-}
-
-#[tauri::command]
-async fn delete_items(
-    ep: CloudEndpoint,
-    items: Vec<TransferItem>,
-    state: State<'_, AppState>,
-) -> Result<usize, String> {
-    if items.is_empty() {
-        return Ok(0);
-    }
-    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
-
-    let mut deleted = 0_usize;
-    for item in items {
-        let clean_rel = security::validate_rel_path(&item.rel_path, false)?;
-        if ep.is_local_bridge && (clean_rel == "Desktop" || clean_rel == "Documents") {
-            return Err("iCloud 연결 폴더(Desktop/Documents) 자체는 삭제할 수 없습니다.".to_string());
-        }
-        if ep.is_local_bridge {
-            if let Some(root) = ep.local_root.as_deref() {
-                let _ = security::resolve_safe_local_path(root, &clean_rel, false)?;
-            }
-        }
-        let (eff_fs, eff_rel) =
-            security::resolve_bridge_rclone_target(&ep.fs, ep.is_local_bridge, &clean_rel);
-        // 사용자가 명시적으로 삭제를 확인한 항목에 한해 rclone rcd API로 클라우드 항목 삭제 수행 (Evict와 명확히 구분)
-        if item.is_dir {
-            state.rclone.purge(&eff_fs, &eff_rel).await?;
-        } else {
-            state.rclone.delete_file(&eff_fs, &eff_rel).await?;
-        }
-        deleted += 1;
-    }
-    Ok(deleted)
-}
-
-#[tauri::command]
 async fn wizard_test_write(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.wizard.try_acquire()?;
     let rclone = state.rclone.clone();
@@ -1309,8 +1217,6 @@ pub fn run() {
             get_adaptive_guard_preview,
             calculate_selection_size,
             create_folder,
-            rename_item,
-            delete_items,
             open_in_finder,
             open_icloud_settings,
             open_external_url,

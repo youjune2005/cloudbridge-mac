@@ -116,26 +116,29 @@ html, body {
   gap: 10px;
 }
 
-/* 상단 바 (macOS 트래픽 라이트 공간 확보, UI-1: SSD 여유 표시가 절대 잘리지 않도록 압축 여유 배분) */
+/* 상단 바 (macOS 트래픽 라이트 공간 확보 + 창 축소 시 자동 재배치 및 가로 스크롤 폴백) */
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 46px;
-  padding: 4px 4px 4px 74px;
+  gap: 6px 8px;
+  min-height: 44px;
+  padding: 4px 4px 4px 68px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   flex-shrink: 0;
 }
 
 .brand-icon {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
   filter: drop-shadow(0 4px 10px rgba(43, 121, 247, 0.25));
 }
 
@@ -151,35 +154,44 @@ html, body {
 }
 
 .brand-title {
-  font-size: 15.5px;
+  font-size: 14.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #102a49;
+  white-space: nowrap;
 }
 
 .mode-strip {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: nowrap;
-  flex-shrink: 1;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
 }
 
 .mode-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 5px 3px 9px;
+  gap: 3px;
+  padding: 2px 4px 2px 7px;
   border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, 0.76);
   border: 1px solid var(--glass-border);
   box-shadow: 0 2px 6px rgba(56, 152, 255, 0.05);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .mode-name {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-sub);
+  white-space: nowrap;
 }
 
 .mini-select {
@@ -190,8 +202,8 @@ html, body {
   color: var(--blue-700);
   font-size: 11px;
   font-weight: 600;
-  padding: 3px 16px 3px 7px;
-  max-width: 96px;
+  padding: 3px 15px 3px 6px;
+  max-width: 82px;
   border-radius: var(--radius-pill);
   cursor: pointer;
   outline: none;
@@ -232,15 +244,22 @@ html, body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.topbar-actions .btn {
+  padding: 6px 12px;
+  font-size: 12px;
 }
 
 .ssd-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 11px;
+  padding: 5px 10px;
   border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, 0.85);
   border: 1px solid rgba(125, 211, 252, 0.6);
@@ -375,6 +394,8 @@ html, body {
   cursor: pointer;
   padding: 4px 8px;
   border-radius: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn-text:hover {
@@ -399,21 +420,57 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 14px;
+  gap: 10px;
+  padding: 7px 12px;
   border-radius: 14px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
-.guard-left {
+.guard-controls {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   flex-wrap: nowrap;
+  flex-shrink: 0;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+
+.guard-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mode-strip::-webkit-scrollbar,
+.topbar-actions::-webkit-scrollbar,
+.guard-controls::-webkit-scrollbar,
+.guard-status::-webkit-scrollbar {
+  height: 4px;
+}
+
+.mode-strip::-webkit-scrollbar-thumb,
+.topbar-actions::-webkit-scrollbar-thumb,
+.guard-controls::-webkit-scrollbar-thumb,
+.guard-status::-webkit-scrollbar-thumb {
+  background: rgba(147, 197, 253, 0.7);
+  border-radius: 99px;
 }
 
 .popover-anchor {
   position: relative;
+  flex-shrink: 0;
 }
 
 .options-popover {
@@ -439,16 +496,19 @@ html, body {
   width: 1px;
   height: 18px;
   background: rgba(147, 197, 253, 0.55);
+  flex-shrink: 0;
 }
 
 .toggle-item {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-main);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .toggle-item input {
@@ -462,6 +522,7 @@ html, body {
   border-radius: var(--radius-pill);
   background: #cbdcf2;
   transition: background 0.18s ease;
+  flex-shrink: 0;
 }
 
 .toggle-thumb {
@@ -487,14 +548,16 @@ html, body {
 .auto-guard-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 11px;
+  gap: 6px;
+  padding: 4px 10px;
   border-radius: var(--radius-pill);
   background: linear-gradient(135deg, rgba(240, 249, 255, 0.96), rgba(219, 234, 254, 0.85));
   border: 1px solid rgba(125, 211, 252, 0.65);
   font-size: 11.5px;
   color: var(--text-sub);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ag-tag {
@@ -524,7 +587,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: 5px 10px;
   border-radius: var(--radius-pill);
   background: linear-gradient(135deg, #e0f2fe, #e0e7ff);
   color: #1e4ea8;
@@ -532,6 +595,8 @@ html, body {
   font-weight: 600;
   border: 1px solid rgba(125, 211, 252, 0.55);
   flex-shrink: 0;
+  white-space: nowrap;
+  margin-left: auto;
 }
 
 .safety-badge.notice {
@@ -711,8 +776,8 @@ html, body {
 }
 
 .filter-input {
-  width: 155px;
-  max-width: 55%;
+  width: 175px;
+  max-width: 68%;
   border: 1px solid rgba(147, 197, 253, 0.55);
   background: rgba(255, 255, 255, 0.9);
   border-radius: var(--radius-pill);
@@ -724,7 +789,7 @@ html, body {
 }
 
 .filter-input:focus {
-  width: 195px;
+  width: 220px;
   border-color: var(--blue-500);
 }
 
@@ -756,16 +821,6 @@ html, body {
 .btn-mini:disabled {
   opacity: 0.4;
   cursor: not-allowed;
-}
-
-.btn-mini.danger {
-  color: #be123c;
-  border-color: rgba(251, 113, 133, 0.45);
-}
-
-.btn-mini.danger:hover:not(:disabled) {
-  background: #fff1f2;
-  border-color: #fb7185;
 }
 
 .btn-mini.hidden {
@@ -1193,7 +1248,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
 }
 
 .stage-stepper {
@@ -1281,7 +1337,7 @@ html, body {
 }
 
 .progress-bar-wrap {
-  width: 280px;
+  width: clamp(140px, 22vw, 280px);
   height: 10px;
   border-radius: var(--radius-pill);
   background: rgba(219, 234, 254, 0.9);
@@ -1678,7 +1734,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
 }
 
 .wiz-foot-left {
@@ -2102,4 +2159,189 @@ html, body {
 @keyframes slideIn {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+/* ============================================================
+   반응형 레이아웃: 창 너비 축소 시 상단 바·가드 리본·패널 자동 재배치 및 축소
+   ============================================================ */
+
+/* 상단 바: 1255px 이하에서 2줄로 깔끔하게 재배치 (1줄: 브랜드+액션+SSD, 2줄: 드라이브 모드) */
+@media (max-width: 1255px) {
+  .topbar {
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 4px 2px 2px 0;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .brand {
+    order: 1;
+    padding-left: 68px;
+  }
+
+  .topbar-actions {
+    order: 2;
+    margin-left: auto;
+    flex-shrink: 1;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .mode-strip {
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    justify-content: flex-start;
+    padding-bottom: 2px;
+  }
+}
+
+/* 디스크 가드 리본: 1200px 이하에서 컨트롤(1줄) / 자동 최적화·안전 배지(2줄)로 분리 */
+@media (max-width: 1200px) {
+  .guard-ribbon {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 7px 12px;
+  }
+
+  .guard-divider {
+    display: none;
+  }
+
+  .guard-controls {
+    flex: 1 0 100%;
+  }
+
+  .guard-status {
+    flex: 1 0 100%;
+  }
+}
+
+/* 중·소형 창(980px 이하): 여백, 중앙 레일, 파일 목록 열 폭, 버튼 크기 함께 축소 */
+@media (max-width: 980px) {
+  .app-shell {
+    padding: 8px 10px 10px;
+    gap: 8px;
+  }
+
+  .brand {
+    gap: 8px;
+    padding-left: 70px;
+  }
+
+  .brand-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .brand-title {
+    font-size: 14.5px;
+  }
+
+  .topbar-actions {
+    gap: 5px;
+  }
+
+  .topbar-actions .btn {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+
+  .ssd-pill {
+    padding: 4px 9px;
+    font-size: 11.5px;
+    gap: 5px;
+  }
+
+  .mode-chip {
+    padding: 2px 5px 2px 8px;
+    gap: 4px;
+  }
+
+  .workspace {
+    grid-template-columns: minmax(0, 1fr) 78px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .rail-btn {
+    padding: 8px 6px;
+    font-size: 11.5px;
+  }
+
+  .pane {
+    padding: 8px 10px 8px;
+    gap: 6px;
+  }
+
+  .file-list-head,
+  .file-row {
+    grid-template-columns: 24px minmax(0, 1fr) 60px 104px;
+    gap: 6px;
+    padding: 6px 6px;
+  }
+
+  .cb-wrap {
+    width: 24px;
+  }
+
+  .status-pill {
+    font-size: 10px;
+    padding: 2px 6px;
+  }
+
+  .filter-input {
+    width: 122px;
+  }
+
+  .filter-input:focus {
+    width: 150px;
+  }
+
+  .pane-footer {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
+
+/* 최소 폭(860px 이하)에서도 가드 리본·안전 배지가 겹치거나 잘리지 않도록 미세 압축 */
+@media (max-width: 860px) {
+  .guard-ribbon {
+    padding: 6px 10px;
+    row-gap: 5px;
+  }
+
+  .guard-controls {
+    gap: 8px;
+  }
+
+  .toggle-item {
+    font-size: 11.5px;
+    gap: 6px;
+  }
+
+  .auto-guard-pill {
+    font-size: 11px;
+    padding: 3px 9px;
+    gap: 5px;
+  }
+
+  .safety-badge {
+    font-size: 11px;
+    padding: 4px 9px;
+    gap: 5px;
+  }
+}
+
+/* 낮은 창 높이(740px 이하)에서는 로그 콘솔 높이를 살짝 줄여 파일 목록 공간 확보 */
+@media (max-height: 740px) {
+  .bottom-dock {
+    padding: 7px 12px;
+    gap: 5px;
+  }
+
+  .log-console {
+    height: 74px;
+  }
 }

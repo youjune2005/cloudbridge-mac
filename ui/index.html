@@ -82,9 +82,9 @@
       </div>
     </header>
 
-    <!-- 디스크 가드 & Sync Gate 리본 (단일 행 유지 + 추가 옵션 팝오버) -->
+    <!-- 디스크 가드 & Sync Gate 리본 (창 너비에 맞춰 자동 축소/줄바꿈 + 가로 스크롤 대비) -->
     <section class="guard-ribbon glass-card">
-      <div class="guard-left">
+      <div class="guard-controls">
         <label class="toggle-item" title="이동 시 바로 삭제하지 않고 복사 → 크기·해시 검증 → (로컬 브리지 Sync Gate) 통과 후에만 원본을 안전하게 삭제합니다">
           <input type="checkbox" id="chk-verify-move" checked />
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
@@ -102,9 +102,11 @@
             ⚙️ 추가 옵션 ▾
           </button>
         </div>
+      </div>
 
-        <div class="guard-divider"></div>
+      <div class="guard-divider" aria-hidden="true"></div>
 
+      <div class="guard-status">
         <div class="auto-guard-pill" id="auto-guard-pill" title="Mac SSD 여유·전체 용량, 실측 인터넷 속도(EWMA), 전송 파일 규모를 수식으로 실시간 계산해 최대 배치 한도와 SSD 최소 여유를 자동 최적화합니다.">
           <span class="ag-tag">✨ 자동 최적화</span>
           <span class="ag-metric hidden" id="ag-selected-wrap">선택 <strong id="ag-selected">0 B</strong></span>
@@ -114,11 +116,11 @@
           <span class="ag-metric">최소여유 <strong id="ag-reserve">-- GB</strong></span>
           <span class="ag-speed hidden" id="ag-speed"></span>
         </div>
-      </div>
 
-      <div class="safety-badge" id="safety-badge" title="클라우드 반영 확인 보호 상태">
-        <svg class="ico-sm" viewBox="0 0 16 16" fill="none"><path d="M8 1.8 3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m5.8 8 1.5 1.5L10.4 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span id="safety-badge-text">클라우드 반영 확인 보호 활성</span>
+        <div class="safety-badge" id="safety-badge" title="클라우드 반영 확인 보호 상태">
+          <svg class="ico-sm" viewBox="0 0 16 16" fill="none"><path d="M8 1.8 3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m5.8 8 1.5 1.5L10.4 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span id="safety-badge-text">클라우드 반영 확인 보호 활성</span>
+        </div>
       </div>
     </section>
 
@@ -147,9 +149,7 @@
         </div>
         <div class="pane-action-bar">
           <div class="pane-crud-bar">
-            <button id="left-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 폴더</button>
-            <button id="left-rename" class="btn-mini" disabled title="항목을 하나 선택하면 이름을 바꿀 수 있습니다">이름 변경</button>
-            <button id="left-delete" class="btn-mini danger" disabled title="삭제할 항목을 먼저 선택해 주세요">삭제</button>
+            <button id="left-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
           </div>
           <input type="search" id="left-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         </div>
@@ -233,9 +233,7 @@
         </div>
         <div class="pane-action-bar">
           <div class="pane-crud-bar">
-            <button id="right-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 폴더</button>
-            <button id="right-rename" class="btn-mini" disabled title="항목을 하나 선택하면 이름을 바꿀 수 있습니다">이름 변경</button>
-            <button id="right-delete" class="btn-mini danger" disabled title="삭제할 항목을 먼저 선택해 주세요">삭제</button>
+            <button id="right-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
           </div>
           <input type="search" id="right-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         </div>

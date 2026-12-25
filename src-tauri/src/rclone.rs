@@ -63,18 +63,6 @@ fn find_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
-pub fn join_fs_path(fs: &str, subpath: &str) -> String {
-    let clean = subpath.trim_matches('/');
-    if clean.is_empty() {
-        return fs.to_string();
-    }
-    if fs.ends_with(':') {
-        format!("{fs}{clean}")
-    } else {
-        format!("{}/{clean}", fs.trim_end_matches('/'))
-    }
-}
-
 fn random_token(len: usize) -> String {
     thread_rng()
         .sample_iter(&Alphanumeric)
@@ -510,23 +498,6 @@ impl RcloneClient {
             hash,
             mod_time,
         }))
-    }
-
-    pub async fn move_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {
-        let data = self
-            .call(
-                "/sync/move",
-                json!({
-                    "srcFs": src_fs_full,
-                    "dstFs": dst_fs_full,
-                    "deleteEmptySrcDirs": true,
-                    "_async": true,
-                }),
-            )
-            .await?;
-        data.get("jobid")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
     }
 
     pub async fn job_status(&self, jobid: i64) -> Result<Value, String> {
