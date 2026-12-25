@@ -170,6 +170,28 @@ class RcloneClient:
         data = self.call("/operations/list", payload)
         return data.get("list") or []
 
+    def list_dir_recursive_all(self, fs: str, remote: str = "") -> list[dict[str, Any]]:
+        data = self.call(
+            "/operations/list",
+            {"fs": fs, "remote": remote.strip("/"), "opt": {"recurse": True}},
+        )
+        return data.get("list") or []
+
+    def mkdir(self, fs: str, remote: str) -> None:
+        self.call("/operations/mkdir", {"fs": fs, "remote": remote.strip("/")})
+
+    def stat_any(self, fs: str, remote: str) -> Optional[FileStat]:
+        data = self.call("/operations/stat", {"fs": fs, "remote": remote.strip("/")})
+        item = data.get("item")
+        if not isinstance(item, dict):
+            return None
+        return FileStat(
+            size=int(item.get("Size", -1)),
+            is_dir=bool(item.get("IsDir", False)),
+            hash_value=None,
+            mod_time=str(item.get("ModTime", "")),
+        )
+
     def copy_file(self, src_fs: str, src_remote: str, dst_fs: str, dst_remote: str) -> int:
         data = self.call(
             "/operations/copyfile",

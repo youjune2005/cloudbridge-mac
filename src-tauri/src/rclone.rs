@@ -303,6 +303,22 @@ impl RcloneClient {
         Ok(entries)
     }
 
+    /// 파일과 빈 하위 폴더를 모두 포함해 재귀 조회합니다 (P0-3 빈 폴더 누락 방지).
+    pub async fn list_dir_recursive_all(&self, fs: &str, remote: &str) -> Result<Vec<Value>, String> {
+        let payload = json!({
+            "fs": fs,
+            "remote": remote.trim_matches('/'),
+            "opt": { "recurse": true }
+        });
+        let data = self.call("/operations/list", payload).await?;
+        let entries = data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(entries)
+    }
+
     pub async fn copy_file(
         &self,
         src_fs: &str,
@@ -494,22 +510,6 @@ impl RcloneClient {
             hash,
             mod_time,
         }))
-    }
-
-    pub async fn copy_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {
-        let data = self
-            .call(
-                "/sync/copy",
-                json!({
-                    "srcFs": src_fs_full,
-                    "dstFs": dst_fs_full,
-                    "_async": true,
-                }),
-            )
-            .await?;
-        data.get("jobid")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
     }
 
     pub async fn move_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {

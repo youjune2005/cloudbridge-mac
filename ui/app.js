@@ -169,6 +169,8 @@ class CloudPaneController {
     this.loadingToken = 0;
     this.sizeCalcToken = 0;
     this.dstRefreshTimer = null;
+    // UI-10: 폴더 용량 계산 결과를 전송 후에도 유지하기 위한 캐시
+    this.folderSizeCache = new Map();
 
     this.selectEl = document.getElementById(`${side}-endpoint`);
     this.upBtn = document.getElementById(`${side}-up`);
@@ -197,8 +199,9 @@ class CloudPaneController {
     this.deleteBtn.addEventListener("click", () => this.deleteSelectedItems());
   }
 
-  async reloadEndpoints(endpoints, preferProvider = null) {
+  async reloadEndpoints(endpoints, preferProvider = null, preservePathIfSame = false) {
     const prevKey = this.currentEndpoint ? this.currentEndpoint.key : null;
+    const prevFs = this.currentEndpoint ? this.currentEndpoint.fs : null;
     const prevProvider = preferProvider || (this.currentEndpoint ? this.currentEndpoint.provider : null);
 
     this.endpoints = endpoints;
@@ -224,18 +227,27 @@ class CloudPaneController {
 
     if (endpoints.length > 0) {
       this.selectEl.selectedIndex = targetIdx;
-      this.currentEndpoint = endpoints[targetIdx];
+      const nextEp = endpoints[targetIdx];
+      const sameConnection = preservePathIfSame && prevKey === nextEp.key && prevFs === nextEp.fs;
+      this.currentEndpoint = nextEp;
       this.selectEl.title = this.currentEndpoint.detail_name
         ? `${this.currentEndpoint.detail_name} (${this.currentEndpoint.fs})`
         : this.currentEndpoint.label;
-      this.currentPath = "";
       this.finderBtn.disabled = !this.currentEndpoint.is_local_bridge;
-      await this.refresh();
+      // UI-11: 연결이 바뀌지 않았다면 마법사 닫기 시 현재 경로와 선택을 유지
+      if (sameConnection) {
+        await this.refreshQuiet();
+      } else {
+        this.currentPath = "";
+        this.folderSizeCache.clear();
+        await this.refresh();
+      }
     } else {
       this.currentEndpoint = null;
       this.selectEl.title = "";
       this.finderBtn.disabled = true;
       this.entries = [];
+      this.folderSizeCache.clear();
       this.renderList();
     }
     if (typeof updateSafetyBadge === "function") updateSafetyBadge();
@@ -249,6 +261,7 @@ class CloudPaneController {
     this.selectEl.title = ep.detail_name ? `${ep.detail_name} (${ep.fs})` : ep.label;
     this.currentPath = "";
     this.filterEl.value = "";
+    this.folderSizeCache.clear();
     this.finderBtn.disabled = !ep.is_local_bridge;
     await this.refresh();
     if (typeof updateSafetyBadge === "function") updateSafetyBadge();
@@ -337,6 +350,26 @@ class CloudPaneController {
     }, delayMs);
   }
 
+  isMissingDirError(err) {
+    const msg = String(err || "").toLowerCase();
+    return (
+      msg.includes("directory not found") ||
+      msg.includes("object not found") ||
+      msg.includes("no such file") ||
+      msg.includes("not a directory")
+    );
+  }
+
+  async handleMissingCurrentDir() {
+    const parts = this.currentPath.split("/").filter(Boolean);
+    parts.pop();
+    this.currentPath = parts.join("/");
+    this.filterEl.value = "";
+    this.selectedPaths.clear();
+    showToast("이 폴더가 더 이상 없습니다. 상위 폴더로 이동합니다.", "warn");
+    await this.refresh();
+  }
+
   async refreshQuiet() {
     if (!this.currentEndpoint) return;
     const myToken = ++this.loadingToken;
@@ -356,8 +389,12 @@ class CloudPaneController {
       }
       this.entries = entries;
       this.renderList();
-    } catch (_) {
-      // 조용한 갱신 실패는 기존 목록 유지
+    } catch (e) {
+      if (myToken !== this.loadingToken) return;
+      // P0-6: 현재 폴더가 삭제된 경우 상위/루트로 자동 복귀
+      if (this.currentPath && this.isMissingDirError(e)) {
+        await this.handleMissingCurrentDir();
+      }
     }
   }
 
@@ -395,21 +432,48 @@ class CloudPaneController {
       this.renderList();
     } catch (e) {
       if (myToken !== this.loadingToken) return;
+      // P0-6: 사라진 폴더는 rclone 원문 오류 대신 상위/루트로 안전 복귀 + 한국어 안내
+      if (this.currentPath && this.isMissingDirError(e)) {
+        await this.handleMissingCurrentDir();
+        return;
+      }
       this.entries = [];
       this.filteredEntries = [];
+      const isMissing = this.isMissingDirError(e);
       const placeholder = createEl("div", "pane-placeholder error");
-      placeholder.appendChild(createEl("strong", "", "불러오기 실패"));
-      placeholder.appendChild(createEl("span", "", String(e)));
+      placeholder.appendChild(
+        createEl("strong", "", isMissing ? "이 폴더가 더 이상 없습니다" : "폴더를 불러오지 못했습니다")
+      );
+      placeholder.appendChild(
+        createEl(
+          "span",
+          "",
+          isMissing
+            ? "상위 폴더로 이동하거나 새로고침해 주세요."
+            : "클라우드 연결 상태를 확인하거나 마법사에서 연결을 점검해 주세요."
+        )
+      );
       this.listEl.replaceChildren(placeholder);
-      this.summaryEl.textContent = "연결 확인 필요";
+      this.summaryEl.textContent = isMissing ? "폴더 없음" : "연결 확인 필요";
       this.updateSelectionSummary();
     }
   }
 
   renderList() {
-    const q = this.filterEl.value.trim().toLowerCase();
+    const qRaw = this.filterEl.value.trim();
+    const q = qRaw.toLowerCase();
+    const qNfc = qRaw.normalize("NFC").toLowerCase();
+    // P0-5: 원본 이름, 화면 표시 보정 이름(fixed_name), NFC 정규화 이름 모두 검색 대상에 포함
     this.filteredEntries = q
-      ? this.entries.filter((e) => e.name.toLowerCase().includes(q))
+      ? this.entries.filter((e) => {
+          const orig = String(e.name || "");
+          const fixed = String(e.fixed_name || "");
+          return (
+            orig.toLowerCase().includes(q) ||
+            orig.normalize("NFC").toLowerCase().includes(qNfc) ||
+            (fixed && (fixed.toLowerCase().includes(q) || fixed.normalize("NFC").toLowerCase().includes(qNfc)))
+          );
+        })
       : this.entries;
 
     if (this.filteredEntries.length === 0) {
@@ -520,6 +584,7 @@ class CloudPaneController {
         }
         cbShiftHeld = false;
         this.lastClickedIdx = idx;
+        if (this.selectedPaths.size > 0) lastActivePaneSide = this.side;
         this.syncRowSelectionUI();
       });
 
@@ -537,6 +602,7 @@ class CloudPaneController {
           this.selectedPaths.add(entry.rel_path);
         }
         this.lastClickedIdx = idx;
+        if (this.selectedPaths.size > 0) lastActivePaneSide = this.side;
         this.syncRowSelectionUI();
       });
 
@@ -564,6 +630,7 @@ class CloudPaneController {
   toggleSelectAll() {
     if (this.selectAllEl.checked) {
       this.filteredEntries.forEach((e) => this.selectedPaths.add(e.rel_path));
+      if (this.filteredEntries.length > 0) lastActivePaneSide = this.side;
     } else {
       this.filteredEntries.forEach((e) => this.selectedPaths.delete(e.rel_path));
     }
@@ -607,8 +674,9 @@ class CloudPaneController {
       this.renameBtn.title = "이름 변경은 항목을 하나만 선택했을 때 사용할 수 있습니다";
       this.deleteBtn.title = `선택한 ${selected.length}개 항목 삭제 (클라우드 원본 삭제)`;
     } else {
-      this.renameBtn.title = `'${selected[0].name}' 이름 변경`;
-      this.deleteBtn.title = `'${selected[0].name}' 삭제 (클라우드 원본 삭제)`;
+      const shownName = selected[0].display_name || selected[0].name;
+      this.renameBtn.title = `'${shownName}' 이름 변경`;
+      this.deleteBtn.title = `'${shownName}' 삭제 (클라우드 원본 삭제)`;
     }
 
     const hiddenSuffix = hiddenSelected > 0 ? ` · 필터로 숨김 ${hiddenSelected}개(전송 제외)` : "";
@@ -624,28 +692,51 @@ class CloudPaneController {
         this.selectedInfoEl.textContent = `${fileCount}개 (${formatBytes(fileBytes)})${hiddenSuffix}`;
         this.calcSizeBtn.classList.add("hidden");
       } else {
-        this.selectedInfoEl.textContent =
-          (fileCount === 0
-            ? `폴더 ${dirCount}개 · 용량 미계산`
-            : `폴더 ${dirCount}개 + 파일 ${fileCount}개 (${formatBytes(fileBytes)}+ · 폴더 미계산)`) +
-          hiddenSuffix;
-        this.calcSizeBtn.classList.remove("hidden");
-        this.calcSizeBtn.disabled = false;
-        this.calcSizeBtn.textContent = "용량 계산";
+        // UI-10: 같은 선택 폴더에 대해 이전에 계산한 용량이 캐시에 있으면 전송 후에도 유지 표시
+        const cacheKey = this.makeSelectionCacheKey(selected);
+        const cached = this.folderSizeCache.get(cacheKey);
+        if (cached) {
+          this.selectedInfoEl.textContent =
+            (fileCount === 0
+              ? `선택 폴더 ${cached.dir_count}개 · 내부 파일 ${cached.file_count}개 (${formatBytes(cached.total_bytes)})`
+              : `선택 전체 (폴더 ${cached.dir_count}개 + 파일 ${fileCount}개) · 총 ${formatBytes(cached.total_bytes)} (파일 ${cached.file_count}개)`) +
+            hiddenSuffix;
+          this.calcSizeBtn.classList.remove("hidden");
+          this.calcSizeBtn.disabled = false;
+          this.calcSizeBtn.textContent = "재계산";
+        } else {
+          this.selectedInfoEl.textContent =
+            (fileCount === 0
+              ? `폴더 ${dirCount}개 · 용량 미계산`
+              : `폴더 ${dirCount}개 + 파일 ${fileCount}개 (${formatBytes(fileBytes)}+ · 폴더 미계산)`) +
+            hiddenSuffix;
+          this.calcSizeBtn.classList.remove("hidden");
+          this.calcSizeBtn.disabled = false;
+          this.calcSizeBtn.textContent = "용량 계산";
+        }
       }
     }
     if (typeof updateTransferRailButtons === "function") {
       updateTransferRailButtons();
+    }
+    if (typeof updateSafetyBadge === "function") {
+      updateSafetyBadge();
     }
     if (typeof scheduleAdaptiveGuardPreview === "function") {
       scheduleAdaptiveGuardPreview();
     }
   }
 
+  makeSelectionCacheKey(selected) {
+    const epKey = this.currentEndpoint ? `${this.currentEndpoint.key}|${this.currentEndpoint.fs}` : "";
+    return `${epKey}::${selected.map((it) => it.rel_path).sort().join("|")}`;
+  }
+
   async calculateSelectedSize() {
     const selected = this.getSelectedItems();
     if (!this.currentEndpoint || selected.length === 0) return;
     const myCalcToken = ++this.sizeCalcToken;
+    const cacheKey = this.makeSelectionCacheKey(selected);
     const directDirCount = selected.filter((it) => it.is_dir).length;
     const directFileCount = selected.length - directDirCount;
     this.calcSizeBtn.disabled = true;
@@ -653,9 +744,10 @@ class CloudPaneController {
     try {
       const res = await invoke("calculate_selection_size", {
         ep: this.currentEndpoint,
-        items: selected,
+        items: selected.map(({ name, rel_path, is_dir, size }) => ({ name, rel_path, is_dir, size })),
       });
       if (myCalcToken !== this.sizeCalcToken) return;
+      this.folderSizeCache.set(cacheKey, res);
       // UI-5: 폴더만 선택했을 때와 파일+폴더 혼합 선택했을 때의 합계 대상을 문구로 명확히 구분
       if (directFileCount === 0) {
         this.selectedInfoEl.textContent =
@@ -756,7 +848,7 @@ class CloudPaneController {
     try {
       const cnt = await invoke("delete_items", {
         ep: this.currentEndpoint,
-        items: selected,
+        items: selected.map(({ name, rel_path, is_dir, size }) => ({ name, rel_path, is_dir, size })),
       });
       appendLogLine(logConsole, `🗑️ 항목 삭제 완료: ${this.currentEndpoint.label} (${cnt}개)`);
       showToast(`${cnt}개 항목을 삭제했습니다.`, "ok");
@@ -772,6 +864,7 @@ class CloudPaneController {
       .filter((e) => this.selectedPaths.has(e.rel_path))
       .map((e) => ({
         name: e.name,
+        display_name: e.fixed_name || e.name,
         rel_path: e.rel_path,
         is_dir: e.is_dir,
         size: e.size,
@@ -812,10 +905,12 @@ let icloudContinueState = null;
 let lastTransferReport = null;
 let reportFilter = "all";
 let guardPreviewTimer = null;
+let idleResetTimer = null;
+let lastActivePaneSide = "left";
 let currentTransferStage = "idle";
 let lastActiveStageBeforeEnd = "copy";
 
-function renderAdaptiveGuardPlan(plan) {
+function renderAdaptiveGuardPlan(plan, selectionMeta = null) {
   if (!plan) return;
   const batchEl = document.getElementById("ag-batch");
   const resEl = document.getElementById("ag-reserve");
@@ -833,10 +928,16 @@ function renderAdaptiveGuardPlan(plan) {
   const availGb = plan.avail_buffer_bytes / GB;
   const speedMb = plan.speed_bps / (1024 * 1024);
 
-  // UI-10: 선택 파일 크기와 '최대 배치 한도'를 화면 문구에서 명확히 구분
+  // UI-10 & UI-14: 선택 개수와 크기(0 B 포함)를 '최대 배치 한도'와 분리 표시
   if (selWrap && selSep && selEl) {
-    if (!isTransferring && plan.remaining_files > 0) {
-      selEl.textContent = plan.remaining_bytes > 0 ? formatBytes(plan.remaining_bytes) : `${plan.remaining_files}개`;
+    if (!isTransferring && selectionMeta && selectionMeta.count > 0) {
+      if (selectionMeta.hasDirs && selectionMeta.fileCount === 0) {
+        selEl.textContent = `폴더 ${selectionMeta.dirCount}개`;
+      } else if (selectionMeta.hasDirs) {
+        selEl.textContent = `${selectionMeta.count}개 · ${formatBytes(selectionMeta.fileBytes)}+`;
+      } else {
+        selEl.textContent = `${selectionMeta.count}개 · ${formatBytes(selectionMeta.fileBytes)}`;
+      }
       selWrap.classList.remove("hidden");
       selSep.classList.remove("hidden");
     } else {
@@ -872,21 +973,36 @@ async function refreshAdaptiveGuardPreview() {
   try {
     const lSel = leftPane.getSelectedItems();
     const rSel = rightPane.getSelectedItems();
-    const chosen = lSel.length > 0 ? lSel : rSel;
-    const remainingBytes = chosen.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
-    const remainingFiles = chosen.length;
+    const chosen =
+      lastActivePaneSide === "right"
+        ? rSel.length > 0
+          ? rSel
+          : lSel
+        : lSel.length > 0
+          ? lSel
+          : rSel;
+    const dirCount = chosen.filter((it) => it.is_dir).length;
+    const fileCount = chosen.length - dirCount;
+    const fileBytes = chosen.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
     const bothBridge = Boolean(
       leftPane.currentEndpoint &&
         rightPane.currentEndpoint &&
         leftPane.currentEndpoint.is_local_bridge &&
         rightPane.currentEndpoint.is_local_bridge
     );
+    // P0-2: 미리보기에서는 선택 파일 크기를 remainingBytes로 넘기지 않고 디스크·속도 기준 최대 배치 한도를 유지
     const plan = await invoke("get_adaptive_guard_preview", {
-      remainingBytes,
-      remainingFiles,
+      remainingBytes: 0,
+      remainingFiles: 0,
       diskMultiplier: bothBridge ? 2 : 1,
     });
-    renderAdaptiveGuardPlan(plan);
+    renderAdaptiveGuardPlan(plan, {
+      count: chosen.length,
+      dirCount,
+      fileCount,
+      hasDirs: dirCount > 0,
+      fileBytes,
+    });
   } catch (_) {
     // 무시
   }
@@ -1011,6 +1127,11 @@ function updateReportTrigger(report) {
 function renderReportModal(report) {
   if (!report) return;
   const isVerifiedMove = report.report_kind === "verified_move";
+  const tableWrap = document.getElementById("report-table-wrap");
+  if (tableWrap) {
+    // UI-6: 복사·일반 이동 리포트에서는 쓰이지 않는 해시 열 숨김
+    tableWrap.classList.toggle("no-hash", !isVerifiedMove);
+  }
   const titleEl = document.getElementById("report-title");
   const subEl = document.getElementById("report-subtitle");
   const footEl = document.getElementById("report-foot-note");
@@ -1170,7 +1291,7 @@ function renderReportModal(report) {
     const methodEl = createEl("span", `r-badge ${methodCls}`, it.method);
     methodEl.title = it.note;
 
-    const hashEl = createEl("span", "r-hash", it.hash_short ? `${it.hash_short}…` : "-");
+    const hashEl = createEl("span", "r-hash r-hash-col", it.hash_short ? `${it.hash_short}…` : "-");
 
     const srcWrap = createEl("div", "r-center");
     let srcLabel = it.skipped ? "⏭️ 건너뜀" : "복사 유지";
@@ -1214,40 +1335,120 @@ function updateSafetyBadge() {
   const badge = document.getElementById("safety-badge");
   const textEl = document.getElementById("safety-badge-text");
   if (!badge || !textEl) return;
-  const eps = [leftPane.currentEndpoint, rightPane.currentEndpoint].filter(Boolean);
-  const hasThirdPartyBridge = eps.some(
+
+  const leftEp = leftPane.currentEndpoint;
+  const rightEp = rightPane.currentEndpoint;
+  const lCount = leftPane.getSelectedItems().length;
+  const rCount = rightPane.getSelectedItems().length;
+
+  // UI-2: 현재 조합과 실제 도착지 방향에 맞는 보호 배지 표시
+  if (leftEp && rightEp && !leftEp.is_local_bridge && !rightEp.is_local_bridge) {
+    badge.classList.remove("notice");
+    textEl.textContent = "API 직접 전송 · 로컬 공간 미사용";
+    badge.title = "양쪽 모두 클라우드 API(Mode A)로 직접 전송되어 Mac 저장 공간을 쓰지 않습니다.";
+    return;
+  }
+
+  let activeDst = null;
+  if (lCount > 0 && (rCount === 0 || lastActivePaneSide === "left")) {
+    activeDst = rightEp;
+  } else if (rCount > 0 && (lCount === 0 || lastActivePaneSide === "right")) {
+    activeDst = leftEp;
+  }
+
+  if (activeDst) {
+    if (!activeDst.is_local_bridge) {
+      badge.classList.remove("notice");
+      textEl.textContent = "API 도착 전송 · 로컬 쓰기 없음";
+      badge.title = "도착지가 클라우드 API(Mode A)여서 도착지 클라우드 반영 대기가 필요하지 않습니다.";
+      return;
+    }
+    if (activeDst.provider === "onedrive" || activeDst.provider === "gdrive") {
+      badge.classList.add("notice");
+      textEl.textContent = "서드파티 Bridge · 로컬 사본 자동 비우기 제한";
+      badge.title =
+        "도착지(OneDrive/Google Drive 로컬 브리지)는 macOS 정책상 전송 후 Mac 로컬 사본 자동 비우기가 제한될 수 있습니다. 필요 시 Finder의 '공간 확보'를 사용해 주세요.";
+      return;
+    }
+    badge.classList.remove("notice");
+    textEl.textContent = "클라우드 반영 확인 보호 활성";
+    badge.title = "iCloud 로컬 브리지 도착 시 클라우드 서버 업로드가 확인된 뒤에만 Mac 로컬 사본 비우기·원본 삭제를 수행합니다.";
+    return;
+  }
+
+  // 대기 중(선택 없음): 연결된 양쪽 조합 기준 요약
+  const eps = [leftEp, rightEp].filter(Boolean);
+  const hasThirdParty = eps.some(
     (ep) => ep.is_local_bridge && (ep.provider === "onedrive" || ep.provider === "gdrive")
   );
-  if (hasThirdPartyBridge) {
+  const hasIcloud = eps.some((ep) => ep.is_local_bridge && ep.provider === "icloud");
+  if (hasThirdParty) {
     badge.classList.add("notice");
-    textEl.textContent = "서드파티 Bridge · 자동 Evict 제한 가능";
+    textEl.textContent = "서드파티 Bridge 포함 · 자동 비우기 제한 가능";
     badge.title =
-      "OneDrive/Google Drive 로컬 브리지는 macOS 정책상 자동 캐시 비우기(Evict)가 제한될 수 있습니다. 필요하면 Finder에서 '공간 확보'를 사용해 주세요.";
+      "OneDrive/Google Drive 로컬 브리지로 보낼 때는 macOS 정책상 자동 Mac 로컬 사본 비우기가 제한될 수 있습니다.";
+  } else if (hasIcloud) {
+    badge.classList.remove("notice");
+    textEl.textContent = "클라우드 반영 확인 보호 활성";
+    badge.title = "로컬 브리지 쓰기 시 클라우드 서버 업로드 완료 확인 후 Mac 로컬 사본 비우기·원본 삭제를 수행합니다.";
   } else {
     badge.classList.remove("notice");
-    textEl.textContent = "Sync Gate 보호 활성";
-    badge.title = "Mode B 쓰기 시 클라우드 서버 업로드 완료 확인 후 Evict·원본 삭제 수행";
+    textEl.textContent = "API 직접 전송";
+    badge.title = "클라우드 API 직접 전송 모드";
   }
 }
 
 function updateTransferRailButtons() {
-  const leftHasSel = leftPane.getSelectedItems().length > 0 && Boolean(leftPane.currentEndpoint && rightPane.currentEndpoint);
-  const rightHasSel = rightPane.getSelectedItems().length > 0 && Boolean(leftPane.currentEndpoint && rightPane.currentEndpoint);
+  const hasBoth = Boolean(leftPane.currentEndpoint && rightPane.currentEndpoint);
+  const leftHasSel = hasBoth && leftPane.getSelectedItems().length > 0;
+  const rightHasSel = hasBoth && rightPane.getSelectedItems().length > 0;
+
+  // UI-13: 양쪽 모두 선택되어 있으면 마지막으로 선택한 쪽 방향만 활성화해 실수 방지
+  let allowL2R = leftHasSel;
+  let allowR2L = rightHasSel;
+  if (leftHasSel && rightHasSel) {
+    allowL2R = lastActivePaneSide === "left";
+    allowR2L = lastActivePaneSide === "right";
+  }
 
   const lCopy = document.getElementById("btn-l2r-copy");
   const lMove = document.getElementById("btn-l2r-move");
   const rCopy = document.getElementById("btn-r2l-copy");
   const rMove = document.getElementById("btn-r2l-move");
+  const lGroup = document.getElementById("rail-group-l2r");
+  const rGroup = document.getElementById("rail-group-r2l");
 
-  lCopy.disabled = isTransferring || !leftHasSel;
-  lMove.disabled = isTransferring || !leftHasSel;
-  rCopy.disabled = isTransferring || !rightHasSel;
-  rMove.disabled = isTransferring || !rightHasSel;
+  lCopy.disabled = isTransferring || !allowL2R;
+  lMove.disabled = isTransferring || !allowL2R;
+  rCopy.disabled = isTransferring || !allowR2L;
+  rMove.disabled = isTransferring || !allowR2L;
 
-  lCopy.title = leftHasSel ? "좌측에서 우측으로 복사" : "좌측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
-  lMove.title = leftHasSel ? "좌측에서 우측으로 이동" : "좌측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
-  rCopy.title = rightHasSel ? "우측에서 좌측으로 복사" : "우측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
-  rMove.title = rightHasSel ? "우측에서 좌측으로 이동" : "우측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
+  if (lGroup) lGroup.classList.toggle("active-dir", !isTransferring && allowL2R);
+  if (rGroup) rGroup.classList.toggle("active-dir", !isTransferring && allowR2L);
+
+  const lDst = rightPane.currentEndpoint ? `${rightPane.currentEndpoint.label} /${rightPane.currentPath || "(루트)"}` : "우측";
+  const rDst = leftPane.currentEndpoint ? `${leftPane.currentEndpoint.label} /${leftPane.currentPath || "(루트)"}` : "좌측";
+
+  lCopy.title = allowL2R
+    ? `좌측 선택 항목을 '${lDst}'(으)로 복사`
+    : leftHasSel && rightHasSel
+      ? "현재 우측 드라이브가 최근 선택되어 우 → 좌 방향이 활성화되어 있습니다"
+      : "좌측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
+  lMove.title = allowL2R
+    ? `좌측 선택 항목을 '${lDst}'(으)로 이동`
+    : leftHasSel && rightHasSel
+      ? "현재 우측 드라이브가 최근 선택되어 우 → 좌 방향이 활성화되어 있습니다"
+      : "좌측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
+  rCopy.title = allowR2L
+    ? `우측 선택 항목을 '${rDst}'(으)로 복사`
+    : leftHasSel && rightHasSel
+      ? "현재 좌측 드라이브가 최근 선택되어 좌 → 우 방향이 활성화되어 있습니다"
+      : "우측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
+  rMove.title = allowR2L
+    ? `우측 선택 항목을 '${rDst}'(으)로 이동`
+    : leftHasSel && rightHasSel
+      ? "현재 좌측 드라이브가 최근 선택되어 좌 → 우 방향이 활성화되어 있습니다"
+      : "우측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
 }
 
 function updateModeActiveTags(endpoints) {
@@ -1289,13 +1490,13 @@ function setTransferBusy(busy) {
   rightPane.updateSelectionSummary();
 }
 
-async function reloadAllEndpoints(preferInitial = false) {
+async function reloadAllEndpoints(preferInitial = false, preservePathIfSame = false) {
   try {
     const endpoints = await invoke("get_endpoints", { modes: getSelectedModes() });
     updateModeActiveTags(endpoints);
     await Promise.all([
-      leftPane.reloadEndpoints(endpoints, preferInitial ? "gdrive" : null),
-      rightPane.reloadEndpoints(endpoints, preferInitial ? "onedrive" : null),
+      leftPane.reloadEndpoints(endpoints, preferInitial ? "gdrive" : null, preservePathIfSame),
+      rightPane.reloadEndpoints(endpoints, preferInitial ? "onedrive" : null, preservePathIfSame),
     ]);
     updateTransferRailButtons();
     await refreshAdaptiveGuardPreview();
@@ -1400,8 +1601,20 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
     previewEl.replaceChildren(pFrag);
 
     moveWarnEl.classList.toggle("hidden", !moveMode);
-    evictNoticeEl.classList.toggle("hidden", !(preflight && preflight.third_party_evict_notice));
-    icloudNoticeEl.classList.toggle("hidden", !(preflight && preflight.icloud_bridge_notice));
+    // UI-7: 도착지가 서드파티 Mode B일 때만 도착지 비우기 제한 안내 표시
+    evictNoticeEl.classList.toggle("hidden", !(preflight && preflight.third_party_dst_evict_notice));
+    // UI-7: 출발지/도착지 방향에 맞는 iCloud 안내 문구만 표시 (iCloud → Google 복사 시 업로드 안내 오표기 방지)
+    if (preflight && preflight.icloud_dst_notice) {
+      icloudNoticeEl.textContent =
+        "ℹ️ iCloud 도착 전송: 클라우드 서버 반영이 확인된 뒤에만 Mac 로컬 사본을 비웁니다. 반영 확인이 지연되면 로컬 사본을 안전하게 유지합니다.";
+      icloudNoticeEl.classList.remove("hidden");
+    } else if (preflight && preflight.icloud_src_notice) {
+      icloudNoticeEl.textContent =
+        "ℹ️ iCloud 출발 전송: 클라우드에만 있던 파일을 읽은 경우에만 전송 후 임시 로컬 사본을 비웁니다. (이미 Mac에 받아 둔 파일은 기본 설정상 유지됩니다.)";
+      icloudNoticeEl.classList.remove("hidden");
+    } else {
+      icloudNoticeEl.classList.add("hidden");
+    }
 
     const conflictDetails = (preflight && preflight.conflict_details) || [];
     const conflicts = (preflight && preflight.conflicts) || [];
@@ -1470,12 +1683,18 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
 
 async function startTransfer(srcPane, dstPane, moveMode) {
   if (isTransferring || isPreflighting) return;
-  const items = srcPane.getSelectedItems();
-  if (items.length === 0) {
+  const rawItems = srcPane.getSelectedItems();
+  if (rawItems.length === 0) {
     showToast("전송할 파일 또는 폴더를 먼저 선택해 주세요.", "warn");
     return;
   }
+  const items = rawItems.map(({ name, rel_path, is_dir, size }) => ({ name, rel_path, is_dir, size }));
   if (!srcPane.currentEndpoint || !dstPane.currentEndpoint) return;
+
+  if (idleResetTimer) {
+    clearTimeout(idleResetTimer);
+    idleResetTimer = null;
+  }
 
   const fixKorean = document.getElementById("chk-fix-korean").checked;
   let preflight = {
@@ -1483,7 +1702,10 @@ async function startTransfer(srcPane, dstPane, moveMode) {
     conflict_details: [],
     item_previews: [],
     third_party_evict_notice: false,
+    third_party_dst_evict_notice: false,
     icloud_bridge_notice: false,
+    icloud_src_notice: false,
+    icloud_dst_notice: false,
     total_items: items.length,
     total_files_estimate: items.length,
     total_bytes_estimate: 0,
@@ -1735,7 +1957,8 @@ async function closeWizard() {
     setWizardBusy(false);
   }
   wizardBackdrop.classList.add("hidden");
-  await reloadAllEndpoints(false);
+  // UI-11: 연결 변경 없이 마법사만 닫으면 양쪽 현재 폴더 위치와 선택을 유지
+  await reloadAllEndpoints(false, true);
 }
 
 async function connectGdrive() {
@@ -1919,7 +2142,16 @@ function bindEvents() {
   const positionMorePopover = () => {
     const rect = moreBtn.getBoundingClientRect();
     const popWidth = morePop.offsetWidth || 295;
-    const left = Math.max(12, Math.min(rect.left, window.innerWidth - popWidth - 14));
+    // UI-8: 버튼 우측 끝 기준으로 왼쪽 정렬해 좌측 검색창(#left-filter)을 가리지 않도록 배치
+    const leftFilter = document.getElementById("left-filter");
+    let targetLeft = rect.right - popWidth;
+    if (leftFilter) {
+      const fRect = leftFilter.getBoundingClientRect();
+      if (targetLeft + popWidth > fRect.left - 8 && fRect.left - popWidth - 8 >= 12) {
+        targetLeft = fRect.left - popWidth - 8;
+      }
+    }
+    const left = Math.max(12, Math.min(targetLeft, window.innerWidth - popWidth - 14));
     const top = Math.min(rect.bottom + 8, window.innerHeight - 160);
     morePop.style.left = `${Math.round(left)}px`;
     morePop.style.top = `${Math.round(top)}px`;
@@ -2170,8 +2402,21 @@ async function setupListeners() {
     const toastKind = statusKind === "ok" ? "ok" : "warn";
     showToast(message, toastKind);
     await Promise.all([leftPane.refreshQuiet(), rightPane.refreshQuiet()]);
+    await refreshAdaptiveGuardPreview();
 
-    // UI-6 & BE-5: 취소 시점에 도착지에 새로 쓰인 잔여 파일 정리 여부 확인 (위험 버튼·명확한 문구 + 재확인 결과 표시)
+    // UI-5: 종료 결과를 잠깐 보여 준 뒤 단계 표시와 상태 문구를 대기로 초기화 (리포트 버튼은 유지)
+    if (idleResetTimer) clearTimeout(idleResetTimer);
+    idleResetTimer = setTimeout(() => {
+      idleResetTimer = null;
+      if (!isTransferring) {
+        updateStageStepper("idle");
+        progressFill.style.width = "0%";
+        statusText.classList.remove("warn", "ok");
+        statusText.textContent = "대기 중";
+      }
+    }, 4500);
+
+    // UI-6 & BE-5 & P0-1: 취소 시점에 도착지에 새로 쓰인 잔여 파일 정리 여부 확인
     if (cancelled && dst_endpoint && Array.isArray(created_dst_paths) && created_dst_paths.length > 0) {
       const names = created_dst_paths.slice(0, 5).map((c) => `• ${c.rel_path}`).join("\n");
       const more = created_dst_paths.length > 5 ? `\n… 외 ${created_dst_paths.length - 5}개` : "";
@@ -2195,6 +2440,13 @@ async function setupListeners() {
           });
           const deletedCnt = typeof res === "number" ? res : res.deleted || 0;
           const remaining = Array.isArray(res?.remaining) ? res.remaining : [];
+          const removedDirs = Array.isArray(res?.removed_dirs) ? res.removed_dirs : [];
+          if (removedDirs.length > 0) {
+            appendLogLine(
+              logConsole,
+              `🧹 이번 전송에서 새로 만들어진 빈 도착 폴더 정리: ${removedDirs.join(", ")}`
+            );
+          }
           if (remaining.length > 0) {
             appendLogLine(
               logConsole,

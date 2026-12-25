@@ -355,10 +355,11 @@ async fn list_directory(
                     )
                 }
             } else {
+                // UI-3: Mode A 파일은 Mode B의 '클라우드에만 있음'/'Mac에 있음'과 구분되도록 'API로 접근' 표기
                 (
                     "api".to_string(),
-                    "클라우드에만 있음".to_string(),
-                    "클라우드 서버에만 저장된 상태입니다 (Mode A API 직접 접근 · Mac 저장 공간 미사용).".to_string(),
+                    "API로 접근".to_string(),
+                    "클라우드 서버에서 API로 직접 접근합니다 (Mode A · Mac 저장 공간 미사용).".to_string(),
                 )
             };
 
@@ -522,7 +523,10 @@ struct TransferPreflightResult {
     conflict_details: Vec<ConflictDetail>,
     item_previews: Vec<PreflightItemPreview>,
     third_party_evict_notice: bool,
+    third_party_dst_evict_notice: bool,
     icloud_bridge_notice: bool,
+    icloud_src_notice: bool,
+    icloud_dst_notice: bool,
     total_items: usize,
     total_files_estimate: usize,
     total_bytes_estimate: u64,
@@ -534,6 +538,7 @@ struct TransferPreflightResult {
 struct CancelCleanupResult {
     deleted: usize,
     remaining: Vec<String>,
+    removed_dirs: Vec<String>,
 }
 
 #[tauri::command]
@@ -730,18 +735,24 @@ async fn check_transfer_conflicts(
         });
     }
 
-    let third_party_evict_notice = (src.is_local_bridge
-        && (src.provider == "onedrive" || src.provider == "gdrive"))
-        || (dst.is_local_bridge && (dst.provider == "onedrive" || dst.provider == "gdrive"));
-    let icloud_bridge_notice = (src.is_local_bridge && src.provider == "icloud")
-        || (dst.is_local_bridge && dst.provider == "icloud");
+    let third_party_dst_evict_notice =
+        dst.is_local_bridge && (dst.provider == "onedrive" || dst.provider == "gdrive");
+    let third_party_evict_notice = third_party_dst_evict_notice
+        || (src.is_local_bridge && (src.provider == "onedrive" || src.provider == "gdrive"));
+    // UI-7: 출발지/도착지 방향에 맞게 iCloud 안내를 분리 (iCloud → Google 복사 시 도착 업로드 안내 오표기 방지)
+    let icloud_src_notice = src.is_local_bridge && src.provider == "icloud";
+    let icloud_dst_notice = dst.is_local_bridge && dst.provider == "icloud";
+    let icloud_bridge_notice = icloud_src_notice || icloud_dst_notice;
 
     Ok(TransferPreflightResult {
         conflicts,
         conflict_details,
         item_previews,
         third_party_evict_notice,
+        third_party_dst_evict_notice,
         icloud_bridge_notice,
+        icloud_src_notice,
+        icloud_dst_notice,
         total_items: items.len(),
         total_files_estimate,
         total_bytes_estimate,
@@ -757,16 +768,16 @@ async fn cleanup_cancelled_dst_files(
     state: State<'_, AppState>,
 ) -> Result<CancelCleanupResult, String> {
     validate_ipc_endpoints(&state.rclone, &[(&dst, true)]).await?;
-    // S-09: WebView가 전달한 경로가 실제로 직전 취소된 전송에서 백엔드가 새로 만든 파일인지 서버 측 화이트리스트로 검증
-    let authorized_paths = state
+    // S-09 & P0-1: 백엔드가 직전 취소 전송에서 실제로 새로 만든 파일과 새 폴더만 1회 승인
+    // (기존 dest, 상위 폴더, 형제 src 폴더는 절대 삭제 대상에 포함되지 않음)
+    let (authorized_files, authorized_created_dirs) = state
         .transfer
         .authorize_cancelled_cleanup(&dst.fs, &rel_paths)
         .await?;
 
     let mut deleted = 0_usize;
     let mut clean_paths: Vec<String> = Vec::new();
-    let mut parent_dirs: HashSet<String> = HashSet::new();
-    for clean in &authorized_paths {
+    for clean in &authorized_files {
         if dst.is_local_bridge && (clean == "Desktop" || clean == "Documents") {
             continue;
         }
@@ -776,15 +787,6 @@ async fn cleanup_cancelled_dst_files(
                 let _ = security::resolve_safe_local_path(root, clean, false)?;
             }
         }
-        let mut cursor = clean.as_str();
-        while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if !parent.is_empty()
-                && !(dst.is_local_bridge && (parent == "Desktop" || parent == "Documents"))
-            {
-                parent_dirs.insert(parent.to_string());
-            }
-            cursor = parent;
-        }
         let (eff_fs, eff_rel) =
             security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, clean);
         // 사용자가 명시적으로 취소된 도착지 파일 삭제를 요청한 경우이므로 Evict가 아니라 파일 삭제 API 호출
@@ -792,16 +794,6 @@ async fn cleanup_cancelled_dst_files(
             deleted += 1;
         }
         clean_paths.push(clean.clone());
-    }
-
-    let mut dirs_sorted: Vec<String> = parent_dirs.into_iter().collect();
-    dirs_sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    for d in &dirs_sorted {
-        let (eff_fs, eff_dir) =
-            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, d);
-        if !eff_dir.is_empty() {
-            let _ = state.rclone.rmdirs(&eff_fs, &eff_dir, false).await;
-        }
     }
 
     // BE-5: File Provider 동기화 지연으로 잔여 파일이 잠시 남아 있을 수 있으므로 재조회 후 1회 재시도
@@ -833,17 +825,41 @@ async fn cleanup_cancelled_dst_files(
             }
         }
     }
+
+    // P0-1 & BE-5: 잔여 파일이 모두 지워진 경우에만, 이번 취소 전송이 '새로 만든 폴더' 중 실제로 비어 있는 폴더만 정확히 정리
+    // (상위 경로로 거슬러 올라가지 않으므로 기존 dest, 루트, 형제 src 폴더는 절대 건드리지 않음)
+    let mut removed_dirs: Vec<String> = Vec::new();
     if remaining.is_empty() {
-        for d in &dirs_sorted {
+        for d in &authorized_created_dirs {
+            if dst.is_local_bridge && (d == "Desktop" || d == "Documents") {
+                continue;
+            }
+            if dst.is_local_bridge {
+                if let Some(root) = dst.local_root.as_deref() {
+                    if security::resolve_safe_local_path(root, d, false).is_err() {
+                        continue;
+                    }
+                }
+            }
             let (eff_fs, eff_dir) =
                 security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, d);
-            if !eff_dir.is_empty() {
-                let _ = state.rclone.rmdirs(&eff_fs, &eff_dir, false).await;
+            if eff_dir.is_empty() {
+                continue;
+            }
+            // 하위 항목이 0개일 때만 안전하게 제거
+            if let Ok(entries) = state.rclone.list_dir(&eff_fs, &eff_dir, false).await {
+                if entries.is_empty() && state.rclone.rmdirs(&eff_fs, &eff_dir, false).await.is_ok() {
+                    removed_dirs.push(d.clone());
+                }
             }
         }
     }
 
-    Ok(CancelCleanupResult { deleted, remaining })
+    Ok(CancelCleanupResult {
+        deleted,
+        remaining,
+        removed_dirs,
+    })
 }
 
 #[tauri::command]
@@ -1237,14 +1253,16 @@ pub fn run() {
                     if is_transferring {
                         if let Ok(st) = rclone_bg.stats().await {
                             speed = st.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as u64;
-                            if speed >= 512 * 1024 {
+                            let active_list = st.get("transferring").and_then(|v| v.as_array());
+                            let has_active_copy = active_list.map(|a| !a.is_empty()).unwrap_or(false);
+                            // BE-1 & P0-2: 실제 복사가 진행 중이며 취소 중이 아닐 때만 충분한 속도 샘플(>= 4 MB/s 상당)을 기록
+                            if has_active_copy
+                                && !transfer_bg.cancel_flag.load(Ordering::Relaxed)
+                                && speed >= 4 * 1024 * 1024
+                            {
                                 let _ = transfer_bg.record_throughput(speed, 1.0).await;
                             }
-                            if let Some(first) = st
-                                .get("transferring")
-                                .and_then(|v| v.as_array())
-                                .and_then(|arr| arr.first())
-                            {
+                            if let Some(first) = active_list.and_then(|arr| arr.first()) {
                                 percentage = first
                                     .get("percentage")
                                     .and_then(|v| v.as_u64())

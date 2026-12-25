@@ -20,6 +20,8 @@ TIGHT_DISK_RESERVE_RATIO = 0.65
 DISK_BATCH_FRACTION = 0.25
 TARGET_CYCLE_SECS = 60.0
 WARMUP_SPEED_BPS = 20.0 * MB
+MIN_EWMA_SAMPLE_BYTES = 4 * MB
+MIN_VALID_SPEED_BPS = 2.0 * MB
 EWMA_ALPHA = 0.4
 MIN_BATCH_GB = 0.25
 MAX_BATCH_GB = 16.0
@@ -104,11 +106,14 @@ class AdaptiveDiskGuardPlan:
 
 
 def update_ewma_speed(prev_bps: Optional[float], num_bytes: int, elapsed_secs: float) -> Optional[float]:
-    """실시간 EWMA(지수이동평균) 네트워크 처리량 갱신기 (작은 노이즈 파일 왜곡 방지)."""
-    if num_bytes < MB or elapsed_secs < 0.25:
+    """실시간 EWMA(지수이동평균) 네트워크 처리량 갱신기 (P0-2 & BE-1: 소용량·비정상 저속 샘플 제외)."""
+    if num_bytes < MIN_EWMA_SAMPLE_BYTES or elapsed_secs < 0.25:
         return prev_bps
-    sample = max(0.5 * MB, min(2000.0 * MB, num_bytes / elapsed_secs))
-    if prev_bps is not None and prev_bps > 0.0:
+    raw_speed = num_bytes / elapsed_secs
+    if raw_speed < MIN_VALID_SPEED_BPS:
+        return prev_bps
+    sample = max(MIN_VALID_SPEED_BPS, min(2000.0 * MB, raw_speed))
+    if prev_bps is not None and prev_bps >= MIN_VALID_SPEED_BPS:
         return EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * prev_bps
     return sample
 
@@ -121,7 +126,7 @@ def compute_adaptive_plan(
     remaining_files: int,
     disk_multiplier: int = 1,
 ) -> AdaptiveDiskGuardPlan:
-    """Mac SSD 여유/전체 용량 + 실측 인터넷 속도(EWMA) + 전송 파일 규모로 최적 배치·최소여유를 자동 산출합니다."""
+    """Mac SSD 여유/전체 용량 + 실측 인터넷 속도(EWMA)로 최대 배치 한도·최소여유를 자동 산출합니다 (P0-2)."""
     mult = max(1, disk_multiplier)
     free_f = float(max(0, free_bytes))
     total_f = float(total_bytes) if total_bytes > 0 else max(free_f, 256.0 * GB)
@@ -134,7 +139,7 @@ def compute_adaptive_plan(
     avail_f = float(avail_buffer_bytes)
     b_disk = avail_f * DISK_BATCH_FRACTION
 
-    if measured_speed_bps is not None and measured_speed_bps >= 0.25 * MB:
+    if measured_speed_bps is not None and measured_speed_bps >= MIN_VALID_SPEED_BPS:
         speed_bps = measured_speed_bps
         speed_measured = True
     else:
@@ -142,15 +147,9 @@ def compute_adaptive_plan(
         speed_measured = False
 
     b_net = max(MIN_BATCH_GB * GB, min(MAX_BATCH_GB * GB, speed_bps * TARGET_CYCLE_SECS))
-    avg_file = (remaining_bytes / remaining_files) if remaining_files > 0 else 0.0
+    avg_file = (remaining_bytes / remaining_files) if (remaining_files > 0 and remaining_bytes > 0) else 0.0
     target_with_avg = max(b_net, min(avg_file * 2.0, b_disk))
     b_opt = min(b_disk, target_with_avg)
-
-    if remaining_bytes > 0:
-        rem_f = float(remaining_bytes)
-        single_shot_cap = min(b_disk, b_net * 1.5, MAX_BATCH_GB * GB)
-        if rem_f <= single_shot_cap:
-            b_opt = rem_f
 
     if avail_buffer_bytes == 0:
         batch_limit_bytes = 0
@@ -349,6 +348,8 @@ class TransferEngine:
         self.ewma_speed_bps: Optional[float] = initial_speed_bps
 
     def _record_throughput(self, num_bytes: int, elapsed_secs: float) -> None:
+        if self.cancel_event.is_set():
+            return
         self.ewma_speed_bps = update_ewma_speed(self.ewma_speed_bps, num_bytes, elapsed_secs)
 
     def _emit_stage(self, stage: str, detail: str) -> None:
@@ -542,8 +543,8 @@ class TransferEngine:
             if src.fs.rstrip("/") == dst.fs.rstrip("/") and clean_src == cand_dst.strip("/"):
                 raise ValueError("출발지와 도착지 경로가 동일합니다. 다른 폴더나 드라이브를 선택해 주세요.")
 
-        same_fs = src.fs.rstrip("/") == dst.fs.rstrip("/")
-        verified_move = move and guard.verify_before_delete and (not same_fs)
+        ewma_before_run = self.ewma_speed_bps
+        verified_move = move and guard.verify_before_delete
 
         self.log(
             f"🚀 [{src.label} → {dst.label}] {len(items)}개 항목 "
@@ -572,15 +573,9 @@ class TransferEngine:
         self.last_report = report
 
         try:
-            same_local_root = (
-                src.is_local_bridge
-                and dst.is_local_bridge
-                and src.local_root is not None
-                and src.local_root == dst.local_root
-            )
-
-            if (not src.is_local_bridge and not dst.is_local_bridge) or same_local_root:
-                if verified_move and not same_local_root:
+            # P0-4 & BE-7: 로컬 브리지(같은 iCloud 포함)가 관여하면 항상 _run_bridged 경로로 검증·Sync Gate·Evict 수행
+            if not src.is_local_bridge and not dst.is_local_bridge:
+                if verified_move:
                     self._run_verified_direct_move(
                         src, dst, items, dst_dir, guard.fix_korean_filenames, common_hash, report
                     )
@@ -592,8 +587,42 @@ class TransferEngine:
                 return report
 
             tasks, origin_dirs = self._expand_items(src, items, dst_dir, guard.fix_korean_filenames)
+            empty_dirs = [it for it in items if it.is_dir]
+            if not tasks and not empty_dirs:
+                raise RuntimeError("전송할 파일 또는 폴더가 없습니다.")
+
+            # P0-3 & BE-7: 빈 폴더 생성 및 도착지 확인
+            dst_prefix_clean = dst_dir.strip("/")
+            for it in empty_dirs:
+                target_name = (
+                    filename_fix.fix_segment(it.name).fixed if guard.fix_korean_filenames else it.name
+                )
+                target_rel = f"{dst_prefix_clean}/{target_name}".strip("/") if dst_prefix_clean else target_name
+                if dst.is_local_bridge and dst.local_root:
+                    _safe_local_path(dst.local_root, target_rel).mkdir(parents=True, exist_ok=True)
+                self.rclone.mkdir(dst.fs, target_rel)
+                st = self.rclone.stat_any(dst.fs, target_rel)
+                if st is None or not st.is_dir:
+                    raise RuntimeError(f"도착지 빈 폴더 생성 확인 실패: {target_rel}")
+                if not any(t.origin_dir == it.rel_path for t in tasks):
+                    report.push(
+                        VerificationItemRecord(
+                            src_rel=it.rel_path,
+                            dst_rel=target_rel,
+                            size=0,
+                            verified=verified_move,
+                            method="빈 폴더 생성 완료",
+                            hash_algo=None,
+                            hash_short=None,
+                            source_action="deleted" if move else "kept",
+                            note="도착지 빈 폴더 생성 및 존재 확인 완료",
+                        )
+                    )
+
             if not tasks:
-                self.log("전송할 파일이 없습니다.")
+                if move:
+                    self._cleanup_empty_source_dirs(src.fs, origin_dirs, {})
+                self.log(f"✅ 모든 {op_name} 작업이 완료되었습니다.")
                 return report
 
             total_bytes = sum(t.size for t in tasks)
@@ -601,6 +630,10 @@ class TransferEngine:
             self._run_bridged(src, dst, tasks, origin_dirs, move, guard, common_hash, report)
             self.log(f"✅ 모든 {op_name} 작업이 완료되었습니다.")
             return report
+        except BaseException:
+            # BE-1 & BE-7: 취소·실패 시 속도 샘플 오염 복구
+            self.ewma_speed_bps = ewma_before_run
+            raise
         finally:
             self._emit_stage("done", "작업 완료")
 
@@ -829,12 +862,20 @@ class TransferEngine:
                 )
                 src_full = join_fs_path(src.fs, item.rel_path)
                 dst_full = join_fs_path(dst.fs, dst_rel)
-                jobid = (
-                    self.rclone.move_dir(src_full, dst_full)
-                    if move
-                    else self.rclone.copy_dir(src_full, dst_full)
-                )
-                self._wait_job(jobid)
+                if not inner_entries:
+                    self.rclone.mkdir(dst.fs, dst_rel)
+                    st = self.rclone.stat_any(dst.fs, dst_rel)
+                    if st is None or not st.is_dir:
+                        raise RuntimeError(f"도착지 빈 폴더 생성 확인 실패: {dst_rel}")
+                    if move:
+                        self._cleanup_empty_source_dirs(src.fs, [item.rel_path], {})
+                else:
+                    jobid = (
+                        self.rclone.move_dir(src_full, dst_full)
+                        if move
+                        else self.rclone.copy_dir(src_full, dst_full)
+                    )
+                    self._wait_job(jobid)
                 if report:
                     report.push(
                         VerificationItemRecord(
@@ -842,11 +883,11 @@ class TransferEngine:
                             dst_rel=dst_rel,
                             size=item.size,
                             verified=True,
-                            method="폴더 전송 완료",
+                            method="빈 폴더 생성 완료" if not inner_entries else "폴더 전송 완료",
                             hash_algo=None,
                             hash_short=None,
                             source_action="deleted" if move else "kept",
-                            note="직접 폴더 전송 완료",
+                            note="직접 폴더 전송 및 존재 확인 완료",
                         )
                     )
             else:
@@ -859,6 +900,9 @@ class TransferEngine:
                     else self.rclone.copy_file(src.fs, item.rel_path, dst.fs, dst_rel)
                 )
                 self._wait_job(jobid)
+                st = self.rclone.stat_file(dst.fs, dst_rel, None)
+                if st is None or st.is_dir or (st.size >= 0 and st.size != item.size):
+                    raise RuntimeError(f"도착 파일 크기 확인 실패: {dst_rel}")
                 if report:
                     report.push(
                         VerificationItemRecord(
@@ -866,11 +910,11 @@ class TransferEngine:
                             dst_rel=dst_rel,
                             size=item.size,
                             verified=True,
-                            method="전송 완료",
+                            method="전송 완료 · 크기 확인",
                             hash_algo=None,
                             hash_short=None,
                             source_action="deleted" if move else "kept",
-                            note="직접 전송 완료",
+                            note="직접 전송 및 크기 확인 완료",
                         )
                     )
             self.log(f"  ✓ 완료: {item.name}")
@@ -935,17 +979,17 @@ class TransferEngine:
                 break
         return batch, None
 
-    def _try_evict(self, path: Path, provider: str) -> None:
+    def _try_evict(self, path: Path, provider: str, role: str = "도착지") -> None:
         ok, err = macos_bridge.evict_local_copy(path)
         if ok:
-            self.log(f"  🧹 캐시 비우기(Evict) 완료: {path.name}")
+            self.log(f"  🧹 {role} Mac 로컬 사본 비우기 완료: {path.name}")
         elif provider in ("onedrive", "gdrive"):
             self.log(
-                f"  ℹ️ [{path.name}] 서드파티 클라우드는 macOS 정책상 자동 Evict가 제한됩니다 "
+                f"  ℹ️ [{path.name}] 서드파티 클라우드는 macOS 정책상 자동 Mac 로컬 사본 비우기가 제한됩니다 "
                 "(필요 시 Finder에서 '공간 확보' 클릭)"
             )
         else:
-            self.log(f"  ℹ️ Evict 생략({path.name}): {err}")
+            self.log(f"  ℹ️ {role} Mac 로컬 사본 비우기 생략({path.name}): {err}")
 
     def _run_bridged(
         self,
@@ -1166,7 +1210,7 @@ class TransferEngine:
                                 f"  🛡️ [원본 보호] {fname} — {outcome.method} ({outcome.reason}) → 출발지 원본 보존"
                             )
                             if (not was_local) or guard.force_evict_after_read:
-                                self._try_evict(src_local, src.provider)
+                                self._try_evict(src_local, src.provider, "출발지")
                             report.push(
                                 VerificationItemRecord(
                                     src_rel=task.src_rel,
@@ -1192,7 +1236,7 @@ class TransferEngine:
                         self._record_throughput(task.size, time.monotonic() - ft0)
 
                         if (not move) and (not was_local or guard.force_evict_after_read):
-                            self._try_evict(src_local, src.provider)
+                            self._try_evict(src_local, src.provider, "출발지")
 
                         report.push(
                             VerificationItemRecord(
@@ -1270,7 +1314,7 @@ class TransferEngine:
 
                 # 출발지 Evict는 해시 검증이 끝난 뒤에만 수행
                 if src_local and (not move) and (not was_src_local or guard.force_evict_after_read):
-                    self._try_evict(src_local, src.provider)
+                    self._try_evict(src_local, src.provider, "출발지")
 
                 written_records.append((task, dst_local, local_verify))
 

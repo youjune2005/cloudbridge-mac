@@ -116,14 +116,14 @@ html, body {
   gap: 10px;
 }
 
-/* 상단 바 (macOS 트래픽 라이트 공간 확보) */
+/* 상단 바 (macOS 트래픽 라이트 공간 확보, UI-1: SSD 여유 표시가 절대 잘리지 않도록 압축 여유 배분) */
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   min-height: 46px;
-  padding: 4px 6px 4px 78px;
+  padding: 4px 4px 4px 74px;
 }
 
 .brand {
@@ -240,18 +240,22 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  padding: 6px 11px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.8);
+  background: rgba(255, 255, 255, 0.85);
   border: 1px solid rgba(125, 211, 252, 0.6);
   font-size: 12px;
   color: var(--text-sub);
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  white-space: nowrap;
+  min-width: max-content;
 }
 
 .ssd-pill strong {
   color: var(--blue-700);
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .ssd-dot {
@@ -673,6 +677,13 @@ html, body {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
+.crumb:not(.current) {
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .crumb:hover {
   background: var(--sky-100);
   color: var(--blue-700);
@@ -681,6 +692,7 @@ html, body {
 .crumb.current {
   color: var(--blue-700);
   background: rgba(219, 234, 254, 0.72);
+  max-width: none;
 }
 
 .crumb-ellipsis {
@@ -924,15 +936,15 @@ html, body {
 .dir-open-btn {
   margin-left: auto;
   flex-shrink: 0;
-  border: 1px solid rgba(147, 197, 253, 0.55);
-  background: rgba(240, 249, 255, 0.85);
+  border: 1px solid rgba(147, 197, 253, 0.6);
+  background: rgba(240, 249, 255, 0.92);
   color: var(--blue-600);
   font-size: 10.5px;
   font-weight: 700;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: var(--radius-pill);
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.92;
   transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -1087,6 +1099,15 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  padding: 4px;
+  border-radius: 15px;
+  border: 1px solid transparent;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.rail-group.active-dir {
+  background: rgba(224, 242, 254, 0.55);
+  border-color: rgba(96, 165, 250, 0.55);
 }
 
 .rail-label {
@@ -1754,10 +1775,20 @@ html, body {
 .report-table-head,
 .report-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.9fr) 78px 155px 96px 104px;
+  grid-template-columns: minmax(0, 1.9fr) 78px 160px 96px 104px;
   align-items: center;
   gap: 8px;
   padding: 8px 11px;
+}
+
+/* UI-6: 복사·일반 이동 리포트에서는 쓰이지 않는 해시 열을 숨기고 경로 열을 넓힘 */
+.report-table-wrap.no-hash .report-table-head,
+.report-table-wrap.no-hash .report-row {
+  grid-template-columns: minmax(0, 2.5fr) 78px 175px 104px;
+}
+
+.report-table-wrap.no-hash .r-hash-col {
+  display: none;
 }
 
 .report-table-head {
@@ -1969,7 +2000,10 @@ html, body {
 .report-path {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
   font-weight: 600;
   color: var(--text-main);
 }
