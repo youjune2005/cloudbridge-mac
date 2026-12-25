@@ -78,6 +78,7 @@ function appendLogLine(container, msg) {
   if (msg.includes("✅") || msg.includes("✓")) line.classList.add("ok");
   else if (msg.includes("❌")) line.classList.add("err");
   else if (msg.includes("⚠️")) line.classList.add("warn");
+  else if (msg.includes("✨")) line.classList.add("fix");
   else if (msg.includes("🔒") || msg.includes("🧹")) line.classList.add("gate");
   line.textContent = msg;
   container.appendChild(line);
@@ -283,6 +284,10 @@ class CloudPaneController {
       row.className = `file-row ${entry.is_dir ? "is-dir" : ""} ${isSel ? "selected" : ""}`;
       row.dataset.index = String(idx);
 
+      const fixTagHtml = entry.needs_name_fix
+        ? `<span class="fix-tag" title="전송 시 자동 보정 → ${escapeHtml(entry.fixed_name || "")} (${escapeHtml(entry.fix_reason || "")})">✨ 보정 예정</span>`
+        : "";
+
       row.innerHTML = `
         <label class="cb-wrap">
           <input type="checkbox" ${isSel ? "checked" : ""} />
@@ -291,6 +296,7 @@ class CloudPaneController {
         <div class="file-name-cell">
           ${entry.is_dir ? ICON_FOLDER : ICON_FILE}
           <span class="entry-name" title="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</span>
+          ${fixTagHtml}
         </div>
         <span class="entry-size">${entry.is_dir ? "-" : formatBytes(entry.size)}</span>
         <span class="status-pill ${entry.status_kind}">${escapeHtml(entry.status_label)}</span>
@@ -455,6 +461,7 @@ async function startTransfer(srcPane, dstPane, moveMode) {
     batch_gb: Number(document.getElementById("input-batch").value) || 4.0,
     force_evict_after_read: document.getElementById("chk-force-evict").checked,
     auto_fallback_mode_a: document.getElementById("chk-fallback").checked,
+    fix_korean_filenames: document.getElementById("chk-fix-korean").checked,
   };
 
   setTransferBusy(true);

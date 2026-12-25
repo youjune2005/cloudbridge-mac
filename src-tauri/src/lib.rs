@@ -1,3 +1,4 @@
+mod filename_fix;
 mod macos_bridge;
 mod rclone;
 mod setup;
@@ -44,6 +45,9 @@ struct DirEntryDto {
     size: u64,
     status_kind: String, // "folder" | "local" | "cloud" | "api"
     status_label: String,
+    needs_name_fix: bool,
+    fixed_name: Option<String>,
+    fix_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +239,15 @@ async fn list_directory(
                 ("api".to_string(), "API 원격".to_string())
             };
 
+            let fix = filename_fix::fix_segment(&name);
+            let needs_name_fix = fix.changed;
+            let fixed_name = if fix.changed { Some(fix.fixed) } else { None };
+            let fix_reason = if fix.changed {
+                Some(fix.reasons.join(", "))
+            } else {
+                None
+            };
+
             DirEntryDto {
                 name,
                 rel_path,
@@ -242,6 +255,9 @@ async fn list_directory(
                 size,
                 status_kind,
                 status_label,
+                needs_name_fix,
+                fixed_name,
+                fix_reason,
             }
         })
         .collect();

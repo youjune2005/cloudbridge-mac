@@ -1,3 +1,4 @@
+use crate::filename_fix;
 use crate::macos_bridge::{self, SyncGateResult};
 use crate::rclone::{join_fs_path, RcloneClient};
 use serde::{Deserialize, Serialize};
@@ -30,12 +31,18 @@ pub struct TransferItem {
     pub size: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskGuardConfig {
     pub reserve_gb: f64,
     pub batch_gb: f64,
     pub force_evict_after_read: bool,
     pub auto_fallback_mode_a: bool,
+    #[serde(default = "default_true")]
+    pub fix_korean_filenames: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,23 +167,68 @@ fn resolve_fallback_fs(
     None
 }
 
+fn resolve_repaired_dst(
+    app: &AppHandle,
+    dst_prefix: &str,
+    raw_target_subpath: &str,
+    fix_enabled: bool,
+    used_dsts: &mut HashSet<String>,
+) -> String {
+    let clean_sub = raw_target_subpath.trim_matches('/');
+    let final_sub = if fix_enabled {
+        let fix = filename_fix::fix_rel_path(clean_sub);
+        if fix.changed {
+            emit_log(
+                app,
+                format!(
+                    "  ✨ 파일명 자동 보정: '{}' → '{}' ({})",
+                    clean_sub,
+                    fix.fixed,
+                    fix.reasons.join(", ")
+                ),
+            );
+        }
+        fix.fixed
+    } else {
+        clean_sub.to_string()
+    };
+
+    let combined = if dst_prefix.is_empty() {
+        final_sub
+    } else {
+        format!("{dst_prefix}/{final_sub}")
+    };
+    let deduped = filename_fix::deduplicate_dst_path(&combined, used_dsts);
+    if deduped != combined {
+        emit_log(
+            app,
+            format!("  ℹ️ 보정 후 이름 충돌 방지: '{combined}' → '{deduped}'"),
+        );
+    }
+    deduped
+}
+
 async fn expand_items(
     app: &AppHandle,
     rclone: &RcloneClient,
     src: &CloudEndpoint,
     items: &[TransferItem],
     dst_dir: &str,
+    fix_korean_filenames: bool,
 ) -> Result<Vec<FileTask>, String> {
     let mut tasks = Vec::new();
+    let mut used_dsts: HashSet<String> = HashSet::new();
     let dst_prefix = dst_dir.trim_matches('/');
 
     for item in items {
         if !item.is_dir {
-            let dst_rel = if dst_prefix.is_empty() {
-                item.name.clone()
-            } else {
-                format!("{dst_prefix}/{}", item.name)
-            };
+            let dst_rel = resolve_repaired_dst(
+                app,
+                dst_prefix,
+                &item.name,
+                fix_korean_filenames,
+                &mut used_dsts,
+            );
             tasks.push(FileTask {
                 src_rel: item.rel_path.clone(),
                 dst_rel,
@@ -190,24 +242,32 @@ async fn expand_items(
                 if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
                     continue;
                 }
-                let sub = e
+                let raw_path = e
                     .get("Path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim_matches('/');
-                if sub.is_empty() {
+                if raw_path.is_empty() {
                     continue;
                 }
-                let src_rel = if src_base.is_empty() {
-                    sub.to_string()
+                // rclone /operations/list의 Path는 fs 기준 전체 상대 경로를 반환하므로 중복 접두어를 제거
+                let (src_rel, inner_sub) = if !src_base.is_empty() {
+                    if let Some(stripped) = raw_path.strip_prefix(&format!("{src_base}/")) {
+                        (raw_path.to_string(), stripped.to_string())
+                    } else {
+                        (format!("{src_base}/{raw_path}"), raw_path.to_string())
+                    }
                 } else {
-                    format!("{src_base}/{sub}")
+                    (raw_path.to_string(), raw_path.to_string())
                 };
-                let dst_rel = if dst_prefix.is_empty() {
-                    format!("{}/{sub}", item.name)
-                } else {
-                    format!("{dst_prefix}/{}/{sub}", item.name)
-                };
+                let raw_dst_sub = format!("{}/{inner_sub}", item.name);
+                let dst_rel = resolve_repaired_dst(
+                    app,
+                    dst_prefix,
+                    &raw_dst_sub,
+                    fix_korean_filenames,
+                    &mut used_dsts,
+                );
                 let size = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
                 tasks.push(FileTask {
                     src_rel,
@@ -298,6 +358,8 @@ async fn run_direct(
 ) -> Result<(), String> {
     let total = req.items.len();
     let dst_prefix = req.dst_dir.trim_matches('/');
+    let fix_enabled = req.guard.fix_korean_filenames;
+    let mut used_dsts: HashSet<String> = HashSet::new();
 
     for (idx, item) in req.items.iter().enumerate() {
         if ctrl.cancel_flag.load(Ordering::Relaxed) {
@@ -305,31 +367,124 @@ async fn run_direct(
         }
         emit_progress(app, idx, total, format!("직접 전송 중: {}", item.name));
 
-        let dst_rel = if dst_prefix.is_empty() {
-            item.name.clone()
-        } else {
-            format!("{dst_prefix}/{}", item.name)
-        };
+        if item.is_dir {
+            // 폴더 내부에 깨진 한글/NFD 파일명이 포함되어 있는지 먼저 점검
+            let mut inner_needs_fix = false;
+            let mut inner_entries: Vec<(String, String)> = Vec::new();
+            if fix_enabled {
+                if let Ok(entries) = rclone.list_dir(&req.src.fs, &item.rel_path, true).await {
+                    let src_base = item.rel_path.trim_matches('/');
+                    for e in entries {
+                        if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
+                        let raw_path = e
+                            .get("Path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim_matches('/');
+                        if raw_path.is_empty() {
+                            continue;
+                        }
+                        let (src_rel, inner_sub) = if !src_base.is_empty() {
+                            if let Some(stripped) = raw_path.strip_prefix(&format!("{src_base}/")) {
+                                (raw_path.to_string(), stripped.to_string())
+                            } else {
+                                (format!("{src_base}/{raw_path}"), raw_path.to_string())
+                            }
+                        } else {
+                            (raw_path.to_string(), raw_path.to_string())
+                        };
+                        if filename_fix::fix_rel_path(&inner_sub).changed {
+                            inner_needs_fix = true;
+                        }
+                        inner_entries.push((src_rel, inner_sub));
+                    }
+                }
+            }
 
-        let jobid = if item.is_dir {
+            if inner_needs_fix && !inner_entries.is_empty() {
+                emit_log(
+                    app,
+                    format!(
+                        "✨ 폴더 '{}' 내부에서 깨진/NFD 한글 파일명이 감지되어 파일 단위로 보정 전송합니다 ({}개 파일).",
+                        item.name,
+                        inner_entries.len()
+                    ),
+                );
+                for (f_idx, (src_rel, sub)) in inner_entries.iter().enumerate() {
+                    if ctrl.cancel_flag.load(Ordering::Relaxed) {
+                        return Err("사용자가 전송을 취소했습니다.".to_string());
+                    }
+                    let raw_dst_sub = format!("{}/{sub}", item.name);
+                    let dst_rel = resolve_repaired_dst(
+                        app,
+                        dst_prefix,
+                        &raw_dst_sub,
+                        true,
+                        &mut used_dsts,
+                    );
+                    let fname = Path::new(&dst_rel)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| dst_rel.clone());
+                    emit_progress(
+                        app,
+                        f_idx,
+                        inner_entries.len(),
+                        format!("보정 직접 전송 중: {fname}"),
+                    );
+                    let jobid = if req.move_mode {
+                        rclone
+                            .move_file(&req.src.fs, src_rel, &req.dst.fs, &dst_rel)
+                            .await?
+                    } else {
+                        rclone
+                            .copy_file(&req.src.fs, src_rel, &req.dst.fs, &dst_rel)
+                            .await?
+                    };
+                    wait_job(rclone, ctrl, jobid).await?;
+                }
+                emit_log(app, format!("  ✓ 폴더 보정 전송 완료: {}", item.name));
+                emit_progress(app, idx + 1, total, format!("완료: {}", item.name));
+                continue;
+            }
+
+            let dst_rel = resolve_repaired_dst(
+                app,
+                dst_prefix,
+                &item.name,
+                fix_enabled,
+                &mut used_dsts,
+            );
             let src_full = join_fs_path(&req.src.fs, &item.rel_path);
             let dst_full = join_fs_path(&req.dst.fs, &dst_rel);
-            if req.move_mode {
+            let jobid = if req.move_mode {
                 rclone.move_dir(&src_full, &dst_full).await?
             } else {
                 rclone.copy_dir(&src_full, &dst_full).await?
-            }
-        } else if req.move_mode {
-            rclone
-                .move_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
-                .await?
+            };
+            wait_job(rclone, ctrl, jobid).await?;
         } else {
-            rclone
-                .copy_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
-                .await?
-        };
+            let dst_rel = resolve_repaired_dst(
+                app,
+                dst_prefix,
+                &item.name,
+                fix_enabled,
+                &mut used_dsts,
+            );
+            let jobid = if req.move_mode {
+                rclone
+                    .move_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
+                    .await?
+            } else {
+                rclone
+                    .copy_file(&req.src.fs, &item.rel_path, &req.dst.fs, &dst_rel)
+                    .await?
+            };
+            wait_job(rclone, ctrl, jobid).await?;
+        }
 
-        wait_job(rclone, ctrl, jobid).await?;
         emit_log(app, format!("  ✓ 완료: {}", item.name));
         emit_progress(app, idx + 1, total, format!("완료: {}", item.name));
     }
@@ -594,7 +749,15 @@ pub async fn execute_transfer(
             return Ok(());
         }
 
-        let tasks = expand_items(&app, &rclone, &req.src, &req.items, &req.dst_dir).await?;
+        let tasks = expand_items(
+            &app,
+            &rclone,
+            &req.src,
+            &req.items,
+            &req.dst_dir,
+            req.guard.fix_korean_filenames,
+        )
+        .await?;
         if tasks.is_empty() {
             emit_log(&app, "전송할 파일이 없습니다.");
             return Ok(());

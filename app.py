@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import filename_fix
 import macos_bridge
 from rclone_client import RcloneClient
 from setup_wizard import SetupWizardDialog
@@ -205,20 +206,25 @@ class CloudPane(QWidget):
             size = int(e.get("Size", 0))
             rel_path = f"{self.current_path}/{name}".strip("/")
 
+            fix = filename_fix.fix_segment(name)
             if is_dir:
-                display_name = f"📁 {name}"
+                display_name = f"📁 {name}" + (" ✨" if fix.changed else "")
                 size_str = "-"
-                status_str = "폴더"
+                status_str = "폴더 (보정 예정)" if fix.changed else "폴더"
             else:
-                display_name = f"📄 {name}"
+                display_name = f"📄 {name}" + (" ✨" if fix.changed else "")
                 size_str = format_bytes(size)
                 if self.current_endpoint.is_local_bridge and self.current_endpoint.local_root:
                     local_p = self.current_endpoint.local_root / rel_path
                     status_str = "💾 로컬" if macos_bridge.is_downloaded_locally(local_p) else "☁️ 클라우드"
                 else:
                     status_str = "API 원격"
+                if fix.changed:
+                    status_str = f"{status_str} · 보정예정"
 
             row = QTreeWidgetItem(self.tree, [display_name, size_str, status_str])
+            if fix.changed:
+                row.setToolTip(0, f"전송 시 자동 보정: {fix.fixed} ({', '.join(fix.reasons)})")
             row.setData(
                 0,
                 Qt.ItemDataRole.UserRole,
@@ -280,6 +286,10 @@ class MainWindow(QMainWindow):
         self.chk_force_evict = QCheckBox("읽기 후 항상 Evict 시도")
         self.chk_force_evict.setChecked(False)
         guard_row.addWidget(self.chk_force_evict)
+
+        self.chk_fix_korean = QCheckBox("한글 파일명 자동 보정")
+        self.chk_fix_korean.setChecked(True)
+        guard_row.addWidget(self.chk_fix_korean)
 
         guard_row.addSpacing(12)
         guard_row.addWidget(QLabel("배치(GB):"))
@@ -453,6 +463,7 @@ class MainWindow(QMainWindow):
             batch_gb=self.spin_batch.value(),
             force_evict_after_read=self.chk_force_evict.isChecked(),
             auto_fallback_mode_a=self.chk_fallback.isChecked(),
+            fix_korean_filenames=self.chk_fix_korean.isChecked(),
         )
 
         self.set_busy(True)

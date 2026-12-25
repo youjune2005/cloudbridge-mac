@@ -802,6 +802,18 @@ html, body {
   color: #4338ca;
 }
 
+.fix-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(135deg, #fef3c7, #e0f2fe);
+  color: #1d4ed8;
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  white-space: nowrap;
+}
+
 /* 빈 상태 / 로딩 / 에러 */
 .pane-placeholder {
   display: flex;
@@ -1020,6 +1032,7 @@ html, body {
 .log-line.warn { color: #b45309; }
 .log-line.err { color: #be123c; }
 .log-line.gate { color: #1d4ed8; font-weight: 600; }
+.log-line.fix { color: #0369a1; font-weight: 600; }
 
 /* 모달 (마법사 & 확인) */
 .modal-backdrop {

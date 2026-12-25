@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+import filename_fix
 import macos_bridge
 from rclone_client import RcloneClient, join_fs_path
 
@@ -35,6 +36,7 @@ class DiskGuardConfig:
     batch_gb: float = 4.0
     force_evict_after_read: bool = False
     auto_fallback_mode_a: bool = True
+    fix_korean_filenames: bool = True
 
 
 @dataclass
@@ -90,25 +92,64 @@ class TransferEngine:
                 return ep.api_fallback_fs
         return None
 
+    def _resolve_repaired_dst(
+        self, dst_prefix: str, raw_sub: str, fix_enabled: bool, used_dsts: set[str]
+    ) -> str:
+        clean_sub = raw_sub.strip("/")
+        if fix_enabled:
+            res = filename_fix.fix_rel_path(clean_sub)
+            if res.changed:
+                self.log(
+                    f"  ✨ 파일명 자동 보정: '{clean_sub}' → '{res.fixed}' ({', '.join(res.reasons)})"
+                )
+            final_sub = res.fixed
+        else:
+            final_sub = clean_sub
+        combined = f"{dst_prefix}/{final_sub}".strip("/") if dst_prefix else final_sub
+        deduped = filename_fix.deduplicate_dst_path(combined, used_dsts)
+        if deduped != combined:
+            self.log(f"  ℹ️ 보정 후 이름 충돌 방지: '{combined}' → '{deduped}'")
+        return deduped
+
     def _expand_items(
-        self, src: CloudEndpoint, items: list[TransferItem], dst_dir: str
+        self,
+        src: CloudEndpoint,
+        items: list[TransferItem],
+        dst_dir: str,
+        fix_korean_filenames: bool = True,
     ) -> list[FileTask]:
         tasks: list[FileTask] = []
+        used_dsts: set[str] = set()
         dst_prefix = dst_dir.strip("/")
 
         for item in items:
             if not item.is_dir:
-                dst_rel = f"{dst_prefix}/{item.name}".strip("/")
+                dst_rel = self._resolve_repaired_dst(
+                    dst_prefix, item.name, fix_korean_filenames, used_dsts
+                )
                 tasks.append(FileTask(src_rel=item.rel_path, dst_rel=dst_rel, size=max(0, item.size)))
             else:
                 self.log(f"📂 폴더 스캔 중: {item.rel_path}")
                 entries = self.rclone.list_dir(src.fs, item.rel_path, recurse=True)
+                src_base = item.rel_path.strip("/")
                 for e in entries:
                     if e.get("IsDir"):
                         continue
-                    sub = e["Path"].strip("/")
-                    src_rel = f"{item.rel_path.strip('/')}/{sub}".strip("/")
-                    dst_rel = f"{dst_prefix}/{item.name}/{sub}".strip("/")
+                    raw_path = e["Path"].strip("/")
+                    if not raw_path:
+                        continue
+                    if src_base and raw_path.startswith(f"{src_base}/"):
+                        src_rel = raw_path
+                        inner_sub = raw_path[len(src_base) + 1 :]
+                    elif src_base:
+                        src_rel = f"{src_base}/{raw_path}"
+                        inner_sub = raw_path
+                    else:
+                        src_rel = raw_path
+                        inner_sub = raw_path
+                    dst_rel = self._resolve_repaired_dst(
+                        dst_prefix, f"{item.name}/{inner_sub}", fix_korean_filenames, used_dsts
+                    )
                     tasks.append(
                         FileTask(src_rel=src_rel, dst_rel=dst_rel, size=max(0, int(e.get("Size", 0))))
                     )
@@ -130,11 +171,11 @@ class TransferEngine:
         if (not src.is_local_bridge and not dst.is_local_bridge) or (
             src.is_local_bridge and dst.is_local_bridge and src.local_root == dst.local_root
         ):
-            self._run_direct(src, dst, items, dst_dir, move)
+            self._run_direct(src, dst, items, dst_dir, move, guard.fix_korean_filenames)
             self.log(f"✅ 모든 {op_name} 작업이 완료되었습니다.")
             return
 
-        tasks = self._expand_items(src, items, dst_dir)
+        tasks = self._expand_items(src, items, dst_dir, guard.fix_korean_filenames)
         if not tasks:
             self.log("전송할 파일이 없습니다.")
             return
@@ -151,14 +192,67 @@ class TransferEngine:
         items: list[TransferItem],
         dst_dir: str,
         move: bool,
+        fix_korean_filenames: bool = True,
     ) -> None:
         total = len(items)
+        dst_prefix = dst_dir.strip("/")
+        used_dsts: set[str] = set()
         for idx, item in enumerate(items, 1):
             if self.cancel_event.is_set():
                 raise InterruptedError("사용자 취소")
             self.progress(idx - 1, total, f"직접 전송 중: {item.name}")
-            dst_rel = f"{dst_dir.strip('/')}/{item.name}".strip("/")
             if item.is_dir:
+                inner_entries: list[tuple[str, str]] = []
+                inner_needs_fix = False
+                if fix_korean_filenames:
+                    try:
+                        entries = self.rclone.list_dir(src.fs, item.rel_path, recurse=True)
+                        src_base = item.rel_path.strip("/")
+                        for e in entries:
+                            if e.get("IsDir"):
+                                continue
+                            raw_path = e["Path"].strip("/")
+                            if not raw_path:
+                                continue
+                            if src_base and raw_path.startswith(f"{src_base}/"):
+                                src_rel = raw_path
+                                inner_sub = raw_path[len(src_base) + 1 :]
+                            elif src_base:
+                                src_rel = f"{src_base}/{raw_path}"
+                                inner_sub = raw_path
+                            else:
+                                src_rel = raw_path
+                                inner_sub = raw_path
+                            if filename_fix.fix_rel_path(inner_sub).changed:
+                                inner_needs_fix = True
+                            inner_entries.append((src_rel, inner_sub))
+                    except Exception:
+                        pass
+
+                if inner_needs_fix and inner_entries:
+                    self.log(
+                        f"✨ 폴더 '{item.name}' 내부에 깨진/NFD 파일명이 있어 파일 단위로 보정 전송합니다 ({len(inner_entries)}개)."
+                    )
+                    for f_idx, (src_rel, sub) in enumerate(inner_entries, 1):
+                        if self.cancel_event.is_set():
+                            raise InterruptedError("사용자 취소")
+                        dst_rel = self._resolve_repaired_dst(
+                            dst_prefix, f"{item.name}/{sub}", True, used_dsts
+                        )
+                        self.progress(f_idx - 1, len(inner_entries), f"보정 직접 전송 중: {Path(dst_rel).name}")
+                        jobid = (
+                            self.rclone.move_file(src.fs, src_rel, dst.fs, dst_rel)
+                            if move
+                            else self.rclone.copy_file(src.fs, src_rel, dst.fs, dst_rel)
+                        )
+                        self._wait_job(jobid)
+                    self.log(f"  ✓ 폴더 보정 전송 완료: {item.name}")
+                    self.progress(idx, total, f"완료: {item.name}")
+                    continue
+
+                dst_rel = self._resolve_repaired_dst(
+                    dst_prefix, item.name, fix_korean_filenames, used_dsts
+                )
                 src_full = join_fs_path(src.fs, item.rel_path)
                 dst_full = join_fs_path(dst.fs, dst_rel)
                 jobid = (
@@ -167,6 +261,9 @@ class TransferEngine:
                     else self.rclone.copy_dir(src_full, dst_full)
                 )
             else:
+                dst_rel = self._resolve_repaired_dst(
+                    dst_prefix, item.name, fix_korean_filenames, used_dsts
+                )
                 jobid = (
                     self.rclone.move_file(src.fs, item.rel_path, dst.fs, dst_rel)
                     if move

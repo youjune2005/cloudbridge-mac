@@ -34,6 +34,9 @@
 - **Sync Gate & 안전한 캐시 비우기(Evict)**
   - Mode B 쓰기 시 `NSURLUbiquitousItemIsUploadedKey`로 **클라우드 서버 업로드 완료를 확인(Sync Gate)하기 전에는 절대 Evict나 이동 원본 삭제를 수행하지 않음**
   - 로컬 캐시 정리는 절대 파일 삭제(`rm`/`unlink`)를 쓰지 않고 Apple 공식 `FileManager.evictUbiquitousItem(at:)`만 호출
+- **한글 파일명 깨짐 자동 보정 (NFC · 모지바케 · URL 복구)**
+  - 전송 시 macOS NFD 자소 분리(`한글` → `한글`), Windows ZIP/macOS 보관함 유틸리티 CP949 모지바케(`ÇÑ±Û`, `«—±€`), UTF-8↔Latin-1/CP1252 깨짐(`í•œê¸€`), URL 퍼센트 인코딩(`%ED%95%9C%EA%B8%80`), 호환 자모 분리를 자동 감지해 표준 유니코드 **NFC**로 보정 업로드
+  - `Café`, `résumé`, `ㅋㅋㅋ`, `50%` 같은 정상 파일명은 오탐 없이 보존하며, 보정 후 동명 충돌 시 자동 고유 접미사 부여로 덮어쓰기 방지
 
 ---
 
