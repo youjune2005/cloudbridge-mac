@@ -29,9 +29,57 @@ pub struct DiskSpace {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct UploadStateResponse {
     state: String,
+    #[serde(default)]
+    exists: bool,
+    #[serde(default = "default_neg_one")]
+    size: i64,
+    #[serde(default)]
+    is_uploaded: Option<bool>,
+    #[serde(default)]
+    is_uploading: Option<bool>,
+}
+
+fn default_neg_one() -> i64 {
+    -1
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadStateInfo {
+    pub state: UploadState,
+    pub exists: bool,
+    pub size: i64,
+    pub is_uploaded: Option<bool>,
+    pub is_uploading: Option<bool>,
+}
+
+impl UploadStateInfo {
+    pub fn unsupported() -> Self {
+        Self {
+            state: UploadState::Unsupported,
+            exists: false,
+            size: -1,
+            is_uploaded: None,
+            is_uploading: None,
+        }
+    }
+
+    pub fn diag_summary(&self) -> String {
+        let up = match self.is_uploaded {
+            Some(v) => v.to_string(),
+            None => "nil".to_string(),
+        };
+        let ing = match self.is_uploading {
+            Some(v) => v.to_string(),
+            None => "nil".to_string(),
+        };
+        format!(
+            "state={:?}, exists={}, size={}B, isUploaded={}, isUploading={}",
+            self.state, self.exists, self.size, up, ing
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,12 +101,13 @@ pub enum UploadState {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum SyncGateResult {
-    Uploaded,
-    Unsupported,
+    Uploaded(UploadStateInfo),
+    Stalled(UploadStateInfo),
+    Unsupported(UploadStateInfo),
     Cancelled,
-    Timeout,
+    Timeout(UploadStateInfo),
 }
 
 fn find_bridge_bin() -> Result<PathBuf, String> {
@@ -169,64 +218,118 @@ pub async fn is_downloaded_locally(path: &str) -> bool {
     }
 }
 
-pub async fn check_upload_state(path: &str) -> UploadState {
-    match run_bridge(&["upload-state", path], None).await {
-        Ok(out) => match serde_json::from_str::<UploadStateResponse>(&out)
-            .map(|r| r.state)
-            .unwrap_or_default()
-            .as_str()
-        {
-            "uploaded" => UploadState::Uploaded,
-            "uploading" => UploadState::Uploading,
-            "pending" => UploadState::Pending,
-            _ => UploadState::Unsupported,
+pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> UploadStateInfo {
+    let exp_str = expected_size.map(|s| s.to_string());
+    let args: Vec<&str> = match exp_str.as_deref() {
+        Some(s) => vec!["upload-state", path, s],
+        None => vec!["upload-state", path],
+    };
+    match run_bridge(&args, None).await {
+        Ok(out) => match serde_json::from_str::<UploadStateResponse>(&out) {
+            Ok(resp) => {
+                let state = match resp.state.as_str() {
+                    "uploaded" => UploadState::Uploaded,
+                    "uploading" => UploadState::Uploading,
+                    "pending" => UploadState::Pending,
+                    _ => UploadState::Unsupported,
+                };
+                UploadStateInfo {
+                    state,
+                    exists: resp.exists,
+                    size: resp.size,
+                    is_uploaded: resp.is_uploaded,
+                    is_uploading: resp.is_uploading,
+                }
+            }
+            Err(_) => UploadStateInfo::unsupported(),
         },
-        Err(_) => UploadState::Unsupported,
+        Err(_) => UploadStateInfo::unsupported(),
     }
 }
 
-pub async fn wait_until_uploaded<F>(
+/// Sync Gate 대기:
+/// - `isUploaded == true && size == expected_size` 이면 즉시 Uploaded 반환
+/// - 파일 크기가 안정적인 상태에서 `uploading`/`pending`이 `stall_secs` 이상 변화 없이 지속되면 Stalled 반환 (1시간 멈춤 방지)
+/// - 로그는 상태 변경 시 + 20초 간격으로만 남겨 과도한 반복 방지
+pub async fn wait_until_uploaded<F, P>(
     path: &str,
+    expected_size: Option<i64>,
     cancel_flag: &Arc<AtomicBool>,
-    timeout_secs: f64,
+    stall_secs: f64,
+    hard_timeout_secs: f64,
     mut log_cb: F,
+    mut tick_cb: P,
 ) -> SyncGateResult
 where
     F: FnMut(String),
+    P: FnMut(u64, &UploadStateInfo),
 {
     let start = Instant::now();
-    let mut last_log = 0.0_f64;
+    let mut last_log_elapsed = -100.0_f64;
+    let mut last_logged_state: Option<UploadState> = None;
     let mut unsupported_streak = 0_u32;
+    let mut stable_size: Option<i64> = None;
+    let mut stable_since = Instant::now();
+
     let file_name = std::path::Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
 
     while !cancel_flag.load(Ordering::Relaxed) {
-        match check_upload_state(path).await {
-            UploadState::Uploaded => return SyncGateResult::Uploaded,
+        let info = check_upload_state(path, expected_size).await;
+        let elapsed = start.elapsed().as_secs_f64();
+        tick_cb(elapsed as u64, &info);
+
+        match info.state {
+            UploadState::Uploaded => {
+                return SyncGateResult::Uploaded(info);
+            }
             UploadState::Unsupported => {
                 unsupported_streak += 1;
                 if unsupported_streak >= 3 {
-                    return SyncGateResult::Unsupported;
+                    return SyncGateResult::Unsupported(info);
                 }
             }
             UploadState::Uploading | UploadState::Pending => {
                 unsupported_streak = 0;
+                if stable_size == Some(info.size) && info.exists {
+                    if stable_since.elapsed().as_secs_f64() >= stall_secs {
+                        log_cb(format!(
+                            "  ⏳ 클라우드 반영 확인 지연(stalled, {}초 경과): {} [{}]",
+                            elapsed as u64,
+                            file_name,
+                            info.diag_summary()
+                        ));
+                        return SyncGateResult::Stalled(info);
+                    }
+                } else {
+                    stable_size = Some(info.size);
+                    stable_since = Instant::now();
+                }
             }
         }
 
-        let elapsed = start.elapsed().as_secs_f64();
-        if elapsed > timeout_secs {
-            log_cb(format!("  ⚠️ 업로드 대기 시간 초과: {file_name}"));
-            return SyncGateResult::Timeout;
-        }
-        if elapsed - last_log >= 10.0 {
+        if elapsed > hard_timeout_secs {
             log_cb(format!(
-                "  ⏳ 클라우드 동기화 업로드 대기 중... ({file_name}, {}초 경과)",
-                elapsed as u64
+                "  ⚠️ 업로드 대기 시간 초과({}초): {} [{}]",
+                elapsed as u64,
+                file_name,
+                info.diag_summary()
             ));
-            last_log = elapsed;
+            return SyncGateResult::Timeout(info);
+        }
+
+        let state_changed = last_logged_state != Some(info.state);
+        if state_changed || (elapsed - last_log_elapsed >= 20.0) {
+            log_cb(format!(
+                "  ⏳ 클라우드 반영 확인 중... ({}, {}초 경과 · {})",
+                file_name,
+                elapsed as u64,
+                info.diag_summary()
+            ));
+            last_logged_state = Some(info.state);
+            last_log_elapsed = elapsed;
         }
 
         tokio::time::sleep(Duration::from_millis(1500)).await;

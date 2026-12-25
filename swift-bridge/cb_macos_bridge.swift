@@ -23,6 +23,10 @@ struct DiskFreeResponse: Codable {
 
 struct UploadStateResponse: Codable {
     let state: String
+    let exists: Bool
+    let size: Int64
+    let is_uploaded: Bool?
+    let is_uploading: Bool?
 }
 
 struct EvictResponse: Codable {
@@ -150,32 +154,59 @@ func handleStatusBatch() {
     emitJSON(result)
 }
 
-func handleUploadState(_ path: String) {
-    guard FileManager.default.fileExists(atPath: path) else {
-        emitJSON(UploadStateResponse(state: "unsupported"))
+func handleUploadState(_ path: String, expectedSize: Int64?) {
+    var st = stat()
+    let exists = FileManager.default.fileExists(atPath: path) && lstat(path, &st) == 0
+    if !exists {
+        emitJSON(UploadStateResponse(
+            state: "unsupported",
+            exists: false,
+            size: -1,
+            is_uploaded: nil,
+            is_uploading: nil
+        ))
         return
     }
 
+    let actualSize = Int64(st.st_size)
     let url = URL(fileURLWithPath: path)
     guard let values = try? url.resourceValues(
         forKeys: [.ubiquitousItemIsUploadedKey, .ubiquitousItemIsUploadingKey]
     ) else {
-        emitJSON(UploadStateResponse(state: "unsupported"))
+        emitJSON(UploadStateResponse(
+            state: "unsupported",
+            exists: true,
+            size: actualSize,
+            is_uploaded: nil,
+            is_uploading: nil
+        ))
         return
     }
 
     let isUp = values.ubiquitousItemIsUploaded
     let isUploading = values.ubiquitousItemIsUploading
 
-    if isUp == nil && isUploading == nil {
-        emitJSON(UploadStateResponse(state: "unsupported"))
+    // 1순위: isUploaded == true이고 (기대 크기가 없거나 실제 크기가 기대 크기와 일치)하면
+    // 지연된 isUploading == true 플래그만으로 완료를 부정하지 않고 uploaded로 판정
+    let sizeMatches = (expectedSize == nil) || (expectedSize! < 0) || (actualSize == expectedSize!)
+    let state: String
+    if isUp == true && sizeMatches {
+        state = "uploaded"
+    } else if isUp == nil && isUploading == nil {
+        state = "unsupported"
     } else if isUploading == true {
-        emitJSON(UploadStateResponse(state: "uploading"))
-    } else if isUp == true {
-        emitJSON(UploadStateResponse(state: "uploaded"))
+        state = "uploading"
     } else {
-        emitJSON(UploadStateResponse(state: "pending"))
+        state = "pending"
     }
+
+    emitJSON(UploadStateResponse(
+        state: state,
+        exists: true,
+        size: actualSize,
+        is_uploaded: isUp,
+        is_uploading: isUploading
+    ))
 }
 
 func isSymlink(_ path: String) -> Bool {
@@ -214,6 +245,17 @@ func resolveAuthorizedBridgePath(_ rawPath: String, allowCloudStorageRoot: Bool)
     }
     if allowCloudStorageRoot && resolved == cloudStorageRoot {
         return resolved
+    }
+    // 항목 7: iCloud Drive 루트의 Desktop/Documents 심볼릭 링크가 실제 ~/Desktop, ~/Documents를 가리킬 때만 예외 허용
+    for linkedName in ["Desktop", "Documents"] {
+        let linkPath = (icloudRoot as NSString).appendingPathComponent(linkedName)
+        let homeTarget = home.appendingPathComponent(linkedName).resolvingSymlinksInPath().standardizedFileURL.path
+        if isSymlink(linkPath) {
+            let linkResolved = URL(fileURLWithPath: linkPath).resolvingSymlinksInPath().standardizedFileURL.path
+            if linkResolved == homeTarget && (resolved == homeTarget || resolved.hasPrefix(homeTarget + "/")) {
+                return resolved
+            }
+        }
     }
     return nil
 }
@@ -273,7 +315,8 @@ case "status-batch":
     handleStatusBatch()
 case "upload-state":
     let p = args.count >= 3 ? args[2] : ""
-    handleUploadState(p)
+    let expSize: Int64? = args.count >= 4 ? Int64(args[3]) : nil
+    handleUploadState(p, expectedSize: expSize)
 case "evict":
     let p = args.count >= 3 ? args[2] : ""
     handleEvict(p)

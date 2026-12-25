@@ -85,7 +85,56 @@ pub fn validate_wizard_input(
     Ok(value.to_string())
 }
 
+/// 항목 7: iCloud Drive 루트의 Desktop / Documents 심볼릭 링크만 제한적으로 허용합니다.
+/// 대상이 실제 `$HOME/Desktop` 또는 `$HOME/Documents`와 일치하는지 확인하며, 그 외 임의 심볼릭 링크는 모두 차단합니다.
+pub fn resolve_icloud_linked_root(local_root: &Path, first_seg: &str) -> Option<PathBuf> {
+    if first_seg != "Desktop" && first_seg != "Documents" {
+        return None;
+    }
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    let icloud_root = home
+        .join("Library")
+        .join("Mobile Documents")
+        .join("com~apple~CloudDocs");
+    let canon_icloud = std::fs::canonicalize(&icloud_root).ok()?;
+    let canon_local = std::fs::canonicalize(local_root).ok()?;
+    if canon_local != canon_icloud {
+        return None;
+    }
+
+    let link_path = canon_icloud.join(first_seg);
+    let meta = std::fs::symlink_metadata(&link_path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let expected_target = std::fs::canonicalize(home.join(first_seg)).ok()?;
+    let actual_target = std::fs::canonicalize(&link_path).ok()?;
+    if actual_target == expected_target && actual_target.is_dir() {
+        Some(actual_target)
+    } else {
+        None
+    }
+}
+
+/// iCloud Drive 루트의 Desktop/Documents 연결 폴더를 rclone이 전역 `-L` 없이 안전하게 탐색/전송하도록
+/// `(실제 fs, 하위 상대 경로)` 쌍으로 해석합니다.
+pub fn resolve_bridge_rclone_target(fs: &str, is_local_bridge: bool, rel_path: &str) -> (String, String) {
+    let clean = rel_path.trim_matches('/');
+    if !is_local_bridge || clean.is_empty() {
+        return (fs.to_string(), clean.to_string());
+    }
+    let (first, rest) = match clean.split_once('/') {
+        Some((f, r)) => (f, r),
+        None => (clean, ""),
+    };
+    if let Some(linked_root) = resolve_icloud_linked_root(Path::new(fs), first) {
+        return (linked_root.to_string_lossy().to_string(), rest.to_string());
+    }
+    (fs.to_string(), clean.to_string())
+}
+
 /// S-02 & S-05: 로컬 브리지 경로가 허용된 루트 하위에 존재하며 심볼릭 링크 탈출이 없는지 검증
+/// (예외: iCloud Drive 루트의 공식 Desktop/Documents 링크만 허용)
 pub fn resolve_safe_local_path(
     local_root: &str,
     rel_path: &str,
@@ -100,33 +149,45 @@ pub fn resolve_safe_local_path(
         return Ok(canonical_root);
     }
 
-    let mut cur = canonical_root.clone();
-    for comp in Path::new(&clean_rel).components() {
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                // 이미 존재하는 경로 구성요소 중 심볼릭 링크가 있으면 탈출 위험으로 차단
-                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "보안상 심볼릭 링크 경로는 허용되지 않습니다: {}",
-                            cur.display()
-                        ));
-                    }
-                    if let Ok(canon) = std::fs::canonicalize(&cur) {
-                        if !canon.starts_with(&canonical_root) {
-                            return Err("로컬 브리지 범위를 벗어난 경로가 감지되었습니다.".to_string());
+    let segments: Vec<&str> = clean_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let (effective_root, start_idx) = if let Some(&first) = segments.first() {
+        if let Some(linked_target) = resolve_icloud_linked_root(&canonical_root, first) {
+            (linked_target, 1_usize)
+        } else {
+            (canonical_root.clone(), 0_usize)
+        }
+    } else {
+        (canonical_root.clone(), 0_usize)
+    };
+
+    let mut cur = effective_root.clone();
+    for seg in &segments[start_idx..] {
+        for comp in Path::new(seg).components() {
+            match comp {
+                Component::Normal(os_seg) => {
+                    cur.push(os_seg);
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "보안상 심볼릭 링크 경로는 허용되지 않습니다: {}",
+                                cur.display()
+                            ));
+                        }
+                        if let Ok(canon) = std::fs::canonicalize(&cur) {
+                            if !canon.starts_with(&effective_root) {
+                                return Err("로컬 브리지 범위를 벗어난 경로가 감지되었습니다.".to_string());
+                            }
                         }
                     }
                 }
-            }
-            _ => {
-                return Err("허용되지 않은 경로 구성요소가 포함되어 있습니다.".to_string());
+                _ => {
+                    return Err("허용되지 않은 경로 구성요소가 포함되어 있습니다.".to_string());
+                }
             }
         }
     }
 
-    if !cur.starts_with(&canonical_root) {
+    if !cur.starts_with(&effective_root) {
         return Err("로컬 브리지 범위를 벗어난 경로입니다.".to_string());
     }
 
@@ -204,21 +265,39 @@ pub fn validate_open_finder_target(
 
     let raw_meta = std::fs::symlink_metadata(path)
         .map_err(|_| "존재하지 않는 폴더 경로입니다.".to_string())?;
-    if raw_meta.file_type().is_symlink() {
+    let is_icloud_special_link = if raw_meta.file_type().is_symlink() {
+        let p = Path::new(path);
+        match (p.parent(), p.file_name().and_then(|s| s.to_str())) {
+            (Some(parent), Some(name)) => resolve_icloud_linked_root(parent, name).is_some(),
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if raw_meta.file_type().is_symlink() && !is_icloud_special_link {
         return Err("보안상 심볼릭 링크는 Finder로 열 수 없습니다.".to_string());
     }
-    if !raw_meta.is_dir() {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|_| "폴더 경로 정규화에 실패했습니다.".to_string())?;
+    if !canon.is_dir() {
         return Err("Finder 열기는 디렉터리만 허용됩니다.".to_string());
     }
 
-    let canon = std::fs::canonicalize(path)
-        .map_err(|_| "폴더 경로 정규화에 실패했습니다.".to_string())?;
-
     let mut allowed_roots = authorized_bridge_roots(bridges);
     if let Ok(home) = std::env::var("HOME") {
-        let cs = PathBuf::from(home).join("Library").join("CloudStorage");
+        let home_pb = PathBuf::from(&home);
+        let cs = home_pb.join("Library").join("CloudStorage");
         if let Ok(cs_canon) = std::fs::canonicalize(cs) {
             allowed_roots.push(cs_canon);
+        }
+        let icloud_root = home_pb
+            .join("Library")
+            .join("Mobile Documents")
+            .join("com~apple~CloudDocs");
+        for linked in ["Desktop", "Documents"] {
+            if let Some(target) = resolve_icloud_linked_root(&icloud_root, linked) {
+                allowed_roots.push(target);
+            }
         }
     }
 
@@ -318,6 +397,7 @@ mod tests {
             key: "evil".into(),
             provider: "icloud".into(),
             label: "Evil".into(),
+            detail_name: None,
             fs: "/Users/someone/.ssh".into(),
             is_local_bridge: true,
             local_root: Some("/Users/someone/.ssh".into()),
@@ -329,6 +409,7 @@ mod tests {
             key: "evil2".into(),
             provider: "gdrive".into(),
             label: "Evil2".into(),
+            detail_name: None,
             fs: "/etc/".into(),
             is_local_bridge: false,
             local_root: None,
@@ -340,6 +421,7 @@ mod tests {
             key: "gdrive:api".into(),
             provider: "gdrive".into(),
             label: "Google Drive".into(),
+            detail_name: None,
             fs: "gdrive:".into(),
             is_local_bridge: false,
             local_root: None,

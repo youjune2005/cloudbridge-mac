@@ -370,6 +370,30 @@ impl RcloneClient {
         Ok(())
     }
 
+    pub async fn mkdir(&self, fs: &str, remote: &str) -> Result<(), String> {
+        self.call(
+            "/operations/mkdir",
+            json!({
+                "fs": fs,
+                "remote": remote.trim_matches('/'),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn purge(&self, fs: &str, remote: &str) -> Result<(), String> {
+        self.call(
+            "/operations/purge",
+            json!({
+                "fs": fs,
+                "remote": remote.trim_matches('/'),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn fs_hashes(&self, fs: &str) -> Vec<String> {
         match self.call("/operations/fsinfo", json!({ "fs": fs })).await {
             Ok(data) => data

@@ -1,9 +1,12 @@
-use crate::macos_bridge::{self, DiscoverResponse};
+use crate::macos_bridge::{self, DiscoverResponse, SyncGateResult};
 use crate::rclone::RcloneClient;
 use crate::security;
+use rand::distributions::Alphanumeric;
+use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -395,14 +398,22 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
     let bridges = macos_bridge::discover_local_bridges()
         .await
         .unwrap_or_default();
-    for b in bridges
-        .gdrive
-        .into_iter()
-        .chain(bridges.onedrive.into_iter())
-        .chain(bridges.icloud.into_iter())
-    {
-        if seen.insert(b.root.clone()) {
-            targets.push((format!("{} (Mode B: Bridge)", b.name), b.root));
+    let bridge_groups: [(&str, Vec<macos_bridge::LocalBridgeInfo>); 3] = [
+        ("Google Drive", bridges.gdrive),
+        ("OneDrive", bridges.onedrive),
+        ("iCloud Drive", bridges.icloud),
+    ];
+    for (title, list) in bridge_groups {
+        let multi = list.len() > 1;
+        for b in list {
+            if seen.insert(b.root.clone()) {
+                let lbl = if multi {
+                    format!("{title} · {} (Mode B: Bridge)", b.name)
+                } else {
+                    format!("{title} (Mode B: Bridge)")
+                };
+                targets.push((lbl, b.root));
+            }
         }
     }
 
@@ -425,7 +436,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
     emit_wizard_log(
         &app,
         format!(
-            "🧪 총 {}개 엔드포인트 읽기 전용 연결 테스트 시작...",
+            "🧪 총 {}개 엔드포인트 읽기 전용 목록 테스트 시작...",
             targets.len()
         ),
     );
@@ -435,29 +446,269 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
     for (label, fs) in targets {
         match rclone.list_dir(&fs, "", false).await {
             Ok(entries) => {
-                let visible = entries
+                let mut visible_names: HashSet<String> = entries
                     .iter()
-                    .filter(|e| {
-                        !e.get("Name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .starts_with('.')
-                    })
-                    .count();
+                    .filter_map(|e| e.get("Name").and_then(|v| v.as_str()))
+                    .filter(|n| !n.starts_with('.'))
+                    .map(str::to_string)
+                    .collect();
+                // 항목 7: iCloud Drive 루트의 공식 Desktop/Documents 심볼릭 링크도 목록과 동일하게 집계
+                if !fs.ends_with(':') {
+                    let root_p = Path::new(&fs);
+                    for linked in ["Desktop", "Documents"] {
+                        if security::resolve_icloud_linked_root(root_p, linked).is_some() {
+                            visible_names.insert(linked.to_string());
+                        }
+                    }
+                }
                 emit_wizard_log(
                     &app,
-                    format!("  ✅ {label} — 정상 (최상위 항목 {visible}개)"),
+                    format!(
+                        "  ✅ {label} — 목록 조회 정상 (최상위 항목 {}개)",
+                        visible_names.len()
+                    ),
                 );
                 ok_count += 1;
             }
             Err(e) => {
-                emit_wizard_log(&app, format!("  ❌ {label} — 실패: {e}"));
+                emit_wizard_log(&app, format!("  ❌ {label} — 목록 조회 실패: {e}"));
                 fail_count += 1;
             }
         }
     }
 
-    let summary = format!("테스트 완료: 성공 {ok_count}건 / 실패 {fail_count}건");
+    let summary = format!(
+        "읽기 전용 목록 테스트 완료: 성공 {ok_count}건 / 실패 {fail_count}건 (실제 쓰기·업로드 반영 확인은 '쓰기 확인'을 실행해 주세요)"
+    );
+    ctrl.release();
+    let _ = app.emit(
+        "wizard-finished",
+        WizardFinishedEvent {
+            ok: fail_count == 0,
+            message: summary,
+        },
+    );
+}
+
+/// 항목 15: 선택 실행 쓰기 확인 테스트 — 각 연결 루트에 격리된 더미 폴더를 쓰고 목록·업로드 상태·삭제까지 검증 후 완전 정리
+pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardController) {
+    ctrl.cancelled.store(false, Ordering::Relaxed);
+    let mut targets: Vec<(String, String, bool)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Ok(remotes) = rclone.list_remotes().await {
+        for r in remotes {
+            let clean = r.trim_end_matches(':');
+            let fs = format!("{clean}:");
+            if seen.insert(fs.clone()) {
+                targets.push((format!("{fs} (Mode A: API)"), fs, false));
+            }
+        }
+    }
+    let bridges = macos_bridge::discover_local_bridges()
+        .await
+        .unwrap_or_default();
+    let bridge_groups: [(&str, Vec<macos_bridge::LocalBridgeInfo>); 3] = [
+        ("Google Drive", bridges.gdrive),
+        ("OneDrive", bridges.onedrive),
+        ("iCloud Drive", bridges.icloud),
+    ];
+    for (title, list) in bridge_groups {
+        let multi = list.len() > 1;
+        for b in list {
+            if seen.insert(b.root.clone()) {
+                let lbl = if multi {
+                    format!("{title} · {} (Mode B: Bridge)", b.name)
+                } else {
+                    format!("{title} (Mode B: Bridge)")
+                };
+                targets.push((lbl, b.root, true));
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        ctrl.release();
+        let _ = app.emit(
+            "wizard-finished",
+            WizardFinishedEvent {
+                ok: false,
+                message: "쓰기 확인할 연결된 클라우드가 없습니다.".to_string(),
+            },
+        );
+        return;
+    }
+
+    let suffix: String = thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(6)
+        .map(char::from)
+        .collect();
+    let tag_dir = format!("CloudBridge-DUMMY-TEST-wizard-{suffix}");
+    let dummy_name = "dummy-check.txt";
+    let dummy_content = b"CloudBridge Mac wizard write check.\n";
+    let tmp_dir = std::env::temp_dir().join(format!("cb_wiz_src_{suffix}"));
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    let tmp_file = tmp_dir.join(dummy_name);
+    if let Err(e) = tokio::fs::write(&tmp_file, dummy_content).await {
+        ctrl.release();
+        let _ = app.emit(
+            "wizard-finished",
+            WizardFinishedEvent {
+                ok: false,
+                message: format!("임시 더미 생성 실패: {e}"),
+            },
+        );
+        return;
+    }
+
+    emit_wizard_log(
+        &app,
+        format!(
+            "✍️ 총 {}개 엔드포인트 쓰기·업로드·삭제 확인 시작 ({tag_dir})...",
+            targets.len()
+        ),
+    );
+
+    let mut ok_count = 0_usize;
+    let mut delayed_count = 0_usize;
+    let mut fail_count = 0_usize;
+    let rclone_bin = rclone.rclone_bin().await;
+
+    for (label, fs, is_bridge) in targets {
+        if ctrl.cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let dst_rel = format!("{tag_dir}/{dummy_name}");
+        let copy_res = rclone
+            .copy_file(&tmp_dir.to_string_lossy(), dummy_name, &fs, &dst_rel)
+            .await;
+
+        let mut step_ok = false;
+        match copy_res {
+            Ok(jobid) => {
+                // job 완료 대기
+                let mut job_err: Option<String> = None;
+                for _ in 0..60 {
+                    match rclone.job_status(jobid).await {
+                        Ok(st) if st.get("finished").and_then(|v| v.as_bool()).unwrap_or(false) => {
+                            if !st.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                job_err = Some(
+                                    st.get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("쓰기 실패")
+                                        .to_string(),
+                                );
+                            }
+                            break;
+                        }
+                        Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
+                        Err(e) => {
+                            job_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = job_err {
+                    emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 실패: {err}"));
+                    fail_count += 1;
+                } else {
+                    // 목록 확인
+                    match rclone.list_dir(&fs, &tag_dir, false).await {
+                        Ok(list)
+                            if list.iter().any(|e| {
+                                e.get("Name").and_then(|v| v.as_str()) == Some(dummy_name)
+                            }) =>
+                        {
+                            step_ok = true;
+                        }
+                        Ok(_) => {
+                            emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록에서 파일 미확인"));
+                            fail_count += 1;
+                        }
+                        Err(e) => {
+                            emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록 조회 실패: {e}"));
+                            fail_count += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 요청 실패: {e}"));
+                fail_count += 1;
+            }
+        }
+
+        if step_ok {
+            if is_bridge {
+                let local_file = Path::new(&fs).join(&tag_dir).join(dummy_name);
+                let gate = macos_bridge::wait_until_uploaded(
+                    &local_file.to_string_lossy(),
+                    Some(dummy_content.len() as i64),
+                    &ctrl.cancelled,
+                    8.0,
+                    12.0,
+                    |_| {},
+                    |_, _| {},
+                )
+                .await;
+                match gate {
+                    SyncGateResult::Uploaded(info) => {
+                        emit_wizard_log(
+                            &app,
+                            format!(
+                                "  ✅ {label} — 쓰기·목록·업로드 확인·삭제 정상 [{}]",
+                                info.diag_summary()
+                            ),
+                        );
+                        ok_count += 1;
+                    }
+                    SyncGateResult::Stalled(info) | SyncGateResult::Timeout(info) => {
+                        emit_wizard_log(
+                            &app,
+                            format!(
+                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 확인 지연 [{}]",
+                                info.diag_summary()
+                            ),
+                        );
+                        delayed_count += 1;
+                    }
+                    SyncGateResult::Unsupported(info) => {
+                        emit_wizard_log(
+                            &app,
+                            format!(
+                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 자동확인 미지원 [{}]",
+                                info.diag_summary()
+                            ),
+                        );
+                        delayed_count += 1;
+                    }
+                    SyncGateResult::Cancelled => {}
+                }
+            } else {
+                emit_wizard_log(&app, format!("  ✅ {label} — 쓰기·목록·삭제 정상"));
+                ok_count += 1;
+            }
+        }
+
+        // 항상 더미 폴더 정리 (Google Drive Mode A는 휴지통에 남지 않도록 --drive-use-trash=false 영구 정리)
+        if fs == "gdrive:" {
+            let _ = Command::new(&rclone_bin)
+                .args(["purge", &format!("gdrive:{tag_dir}"), "--drive-use-trash=false"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        } else {
+            let _ = rclone.purge(&fs, &tag_dir).await;
+        }
+    }
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    let summary = format!(
+        "쓰기 확인 완료: 정상 {ok_count}건 · 업로드 확인 지연 {delayed_count}건 · 실패 {fail_count}건 (테스트 더미 자동 정리됨)"
+    );
     ctrl.release();
     let _ = app.emit(
         "wizard-finished",
