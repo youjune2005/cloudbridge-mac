@@ -445,4 +445,20 @@ mod tests {
         assert!(!is_same_destination("gdrive:", "a/b.txt", "gdrive:", "a/c.txt"));
         assert!(!is_same_destination("gdrive:", "a/b.txt", "onedrive:", "a/b.txt"));
     }
+
+    #[test]
+    fn test_icloud_link_exception_strictly_scoped() {
+        let fake_root = std::env::temp_dir().join(format!("cb_not_icloud_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_root);
+        std::fs::create_dir_all(&fake_root).unwrap();
+        // iCloud 루트가 아닌 곳의 Desktop/Documents는 절대 예외 허용되지 않아야 함
+        assert!(resolve_icloud_linked_root(&fake_root, "Desktop").is_none());
+        assert!(resolve_icloud_linked_root(&fake_root, "Documents").is_none());
+        assert!(resolve_icloud_linked_root(&fake_root, "Other").is_none());
+        let (fs_out, rel_out) =
+            resolve_bridge_rclone_target(&fake_root.to_string_lossy(), true, "Desktop/file.txt");
+        assert_eq!(fs_out, fake_root.to_string_lossy());
+        assert_eq!(rel_out, "Desktop/file.txt");
+        let _ = std::fs::remove_dir_all(&fake_root);
+    }
 }

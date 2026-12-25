@@ -409,6 +409,33 @@ impl RcloneClient {
         }
     }
 
+    /// 파일 또는 디렉터리 존재 여부를 확인합니다 (`filesOnly` 미설정 — 폴더 이름 충돌 검출용).
+    pub async fn stat_any(&self, fs: &str, remote: &str) -> Result<Option<FileStat>, String> {
+        let data = self
+            .call(
+                "/operations/stat",
+                json!({
+                    "fs": fs,
+                    "remote": remote.trim_matches('/'),
+                }),
+            )
+            .await?;
+
+        let Some(item) = data.get("item").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        Ok(Some(FileStat {
+            size: item.get("Size").and_then(|v| v.as_i64()).unwrap_or(-1),
+            is_dir: item.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false),
+            hash: None,
+            mod_time: item
+                .get("ModTime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }))
+    }
+
     /// 단일 파일의 크기·수정시각 및 (요청 시) 지정 해시 1종만 효율적으로 조회합니다.
     pub async fn stat_file(
         &self,
@@ -498,6 +525,36 @@ impl RcloneClient {
 
     pub async fn job_status(&self, jobid: i64) -> Result<Value, String> {
         self.call("/job/status", json!({ "jobid": jobid })).await
+    }
+
+    /// 취소 플래그가 필요 없는 단발성 rclone 비동기 작업(CRUD·마법사 쓰기 테스트 등)의 완료를 대기합니다.
+    pub async fn wait_job_simple(&self, jobid: i64, timeout_secs: u64) -> Result<(), String> {
+        let max_ticks = (timeout_secs.max(1) * 4) as usize;
+        for _ in 0..max_ticks {
+            let status = self.job_status(jobid).await?;
+            if status
+                .get("finished")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                if status
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                let err = status
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("작업 실패")
+                    .to_string();
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err("작업 시간 초과".to_string())
     }
 
     pub async fn stop_job(&self, jobid: i64) {

@@ -182,6 +182,27 @@ async fn get_endpoints(
     Ok(endpoints)
 }
 
+/// S-02: IPC 커맨드 공통 엔드포인트 화이트리스트 검증 헬퍼 (중복 제거)
+async fn validate_ipc_endpoints(
+    rclone: &RcloneClient,
+    checks: &[(&CloudEndpoint, bool)],
+) -> Result<(), String> {
+    let registered_remotes: HashSet<String> = rclone
+        .list_remotes()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| r.trim_end_matches(':').to_string())
+        .collect();
+    let bridges = macos_bridge::discover_local_bridges()
+        .await
+        .unwrap_or_default();
+    for (ep, require_configured) in checks {
+        security::validate_endpoint(ep, &registered_remotes, &bridges, *require_configured)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn list_directory(
     fs: String,
@@ -192,19 +213,7 @@ async fn list_directory(
     state: State<'_, AppState>,
 ) -> Result<Vec<DirEntryDto>, String> {
     let include_hidden = show_hidden.unwrap_or(false);
-    // S-02: IPC로 전달된 엔드포인트 및 상대 경로 검증
     let clean_remote = security::validate_rel_path(&remote, true)?;
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
     let req_ep = CloudEndpoint {
         key: String::new(),
         provider: String::new(),
@@ -215,7 +224,7 @@ async fn list_directory(
         local_root: local_root.clone(),
         api_fallback_fs: None,
     };
-    security::validate_endpoint(&req_ep, &registered_remotes, &bridges, false)?;
+    validate_ipc_endpoints(&state.rclone, &[(&req_ep, false)]).await?;
 
     // 항목 7: iCloud Drive 루트의 공식 Desktop/Documents 심볼릭 링크 진입 시 전역 -L 없이 안전하게 해석
     let (eff_fs, eff_remote) =
@@ -438,19 +447,7 @@ async fn start_transfer(
     }
 
     // S-02 & S-07: 출발지/도착지 엔드포인트, 경로 순회, 동일 경로 자기 덮어쓰기 검증
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&req.src, &registered_remotes, &bridges, true)?;
-    security::validate_endpoint(&req.dst, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&req.src, true), (&req.dst, true)]).await?;
     let clean_dst_dir = security::validate_rel_path(&req.dst_dir, true)?;
     for item in &req.items {
         security::validate_single_name(&item.name)?;
@@ -499,24 +496,14 @@ async fn check_transfer_conflicts(
     fix_korean_filenames: bool,
     state: State<'_, AppState>,
 ) -> Result<TransferPreflightResult, String> {
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&src, &registered_remotes, &bridges, true)?;
-    security::validate_endpoint(&dst, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&src, true), (&dst, true)]).await?;
     let clean_dst_dir = security::validate_rel_path(&dst_dir, true)?;
+    let (eff_dst_fs, eff_dst_dir) =
+        security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean_dst_dir);
 
     let existing_entries = state
         .rclone
-        .list_dir(&dst.fs, &clean_dst_dir, false)
+        .list_dir(&eff_dst_fs, &eff_dst_dir, false)
         .await
         .unwrap_or_default();
     let existing_names: HashSet<String> = existing_entries
@@ -565,36 +552,36 @@ async fn cleanup_cancelled_dst_files(
     rel_paths: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&dst, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&dst, true)]).await?;
 
     let mut deleted = 0_usize;
     let mut parent_dirs: HashSet<String> = HashSet::new();
     for raw in &rel_paths {
         let clean = security::validate_rel_path(raw, false)?;
-        if let Some((parent, _)) = clean.rsplit_once('/') {
-            parent_dirs.insert(parent.to_string());
+        // 중첩 폴더(예: tag/nested/file.txt) 취소 시 모든 상위 빈 폴더 후보(tag/nested, tag)를 함께 수집
+        let mut cursor = clean.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if !parent.is_empty() && !(dst.is_local_bridge && (parent == "Desktop" || parent == "Documents")) {
+                parent_dirs.insert(parent.to_string());
+            }
+            cursor = parent;
         }
+        let (eff_fs, eff_rel) =
+            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean);
         // 사용자가 명시적으로 취소된 도착지 파일 삭제를 요청한 경우이므로 Evict가 아니라 파일 삭제 API 호출
-        if state.rclone.delete_file(&dst.fs, &clean).await.is_ok() {
+        if state.rclone.delete_file(&eff_fs, &eff_rel).await.is_ok() {
             deleted += 1;
         }
     }
-    // 새로 생긴 빈 상위 폴더만 정리 (기존 파일이 있는 폴더는 rmdirs가 건드리지 않음)
+    // 새로 생긴 빈 상위 폴더만 깊은 경로 순으로 정리 (기존 파일이 있는 폴더는 rmdirs가 건드리지 않음)
     let mut dirs_sorted: Vec<String> = parent_dirs.into_iter().collect();
-    dirs_sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+    dirs_sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
     for d in dirs_sorted {
-        let _ = state.rclone.rmdirs(&dst.fs, &d, false).await;
+        let (eff_fs, eff_dir) =
+            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &d);
+        if !eff_dir.is_empty() {
+            let _ = state.rclone.rmdirs(&eff_fs, &eff_dir, false).await;
+        }
     }
     Ok(deleted)
 }
@@ -740,18 +727,7 @@ async fn calculate_selection_size(
     items: Vec<TransferItem>,
     state: State<'_, AppState>,
 ) -> Result<SelectionSizeResult, String> {
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&ep, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
 
     let mut total_bytes: u64 = 0;
     let mut file_count: usize = 0;
@@ -784,25 +760,6 @@ async fn calculate_selection_size(
     })
 }
 
-async fn wait_rclone_job_simple(rclone: &RcloneClient, jobid: i64) -> Result<(), String> {
-    for _ in 0..240 {
-        let status = rclone.job_status(jobid).await?;
-        if status.get("finished").and_then(|v| v.as_bool()).unwrap_or(false) {
-            if status.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return Ok(());
-            }
-            let err = status
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("작업 실패")
-                .to_string();
-            return Err(err);
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    Err("작업 시간 초과".to_string())
-}
-
 #[tauri::command]
 async fn create_folder(
     ep: CloudEndpoint,
@@ -810,18 +767,7 @@ async fn create_folder(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&ep, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
     let clean_parent = security::validate_rel_path(&parent_dir, true)?;
     let clean_name = security::validate_single_name(name.trim())?;
     let rel = if clean_parent.is_empty() {
@@ -835,6 +781,16 @@ async fn create_folder(
         }
     }
     let (eff_fs, eff_rel) = security::resolve_bridge_rclone_target(&ep.fs, ep.is_local_bridge, &rel);
+    if state
+        .rclone
+        .stat_any(&eff_fs, &eff_rel)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Err("같은 이름의 파일 또는 폴더가 이미 존재합니다.".to_string());
+    }
     state.rclone.mkdir(&eff_fs, &eff_rel).await
 }
 
@@ -846,19 +802,11 @@ async fn rename_item(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&ep, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
     let clean_src = security::validate_rel_path(&rel_path, false)?;
+    if ep.is_local_bridge && (clean_src == "Desktop" || clean_src == "Documents") {
+        return Err("iCloud 연결 폴더(Desktop/Documents) 자체의 이름은 변경할 수 없습니다.".to_string());
+    }
     let clean_new = security::validate_single_name(new_name.trim())?;
     let clean_dst = match clean_src.rsplit_once('/') {
         Some((parent, _)) => format!("{parent}/{clean_new}"),
@@ -878,9 +826,10 @@ async fn rename_item(
     let (eff_dst_fs, eff_dst_rel) =
         security::resolve_bridge_rclone_target(&ep.fs, ep.is_local_bridge, &clean_dst);
 
+    // 파일뿐만 아니라 기존 폴더와의 이름 충돌(병합 덮어쓰기)도 stat_any로 차단
     if state
         .rclone
-        .stat_file(&eff_dst_fs, &eff_dst_rel, None)
+        .stat_any(&eff_dst_fs, &eff_dst_rel)
         .await
         .ok()
         .flatten()
@@ -899,7 +848,7 @@ async fn rename_item(
             .move_file(&eff_src_fs, &eff_src_rel, &eff_dst_fs, &eff_dst_rel)
             .await?
     };
-    wait_rclone_job_simple(&state.rclone, jobid).await
+    state.rclone.wait_job_simple(jobid, 60).await
 }
 
 #[tauri::command]
@@ -911,23 +860,11 @@ async fn delete_items(
     if items.is_empty() {
         return Ok(0);
     }
-    let registered_remotes: HashSet<String> = state
-        .rclone
-        .list_remotes()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.trim_end_matches(':').to_string())
-        .collect();
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    security::validate_endpoint(&ep, &registered_remotes, &bridges, true)?;
+    validate_ipc_endpoints(&state.rclone, &[(&ep, true)]).await?;
 
     let mut deleted = 0_usize;
     for item in items {
         let clean_rel = security::validate_rel_path(&item.rel_path, false)?;
-        // iCloud 공식 연결 폴더(Desktop/Documents) 자체는 실수로 삭제되지 않도록 보호
         if ep.is_local_bridge && (clean_rel == "Desktop" || clean_rel == "Documents") {
             return Err("iCloud 연결 폴더(Desktop/Documents) 자체는 삭제할 수 없습니다.".to_string());
         }

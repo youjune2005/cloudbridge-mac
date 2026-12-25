@@ -250,7 +250,7 @@ pub struct VerificationItemRecord {
     pub method: String,
     pub hash_algo: Option<String>,
     pub hash_short: Option<String>,
-    pub source_action: String, // "deleted" | "protected" | "kept"
+    pub source_action: String,    // "deleted" | "protected" | "kept"
     pub cloud_sync_state: String, // "confirmed" | "delayed" | "unsupported" | "na"
     pub skipped: bool,
     pub kept_local_after_evict: bool,
@@ -412,6 +412,46 @@ impl TransferController {
     }
 }
 
+/// 전송 컨텍스트 묶음 (중복 인자 제거 및 iCloud 연결 폴더 안전 해석 일원화)
+struct TransferCtx<'a> {
+    app: &'a AppHandle,
+    rclone: &'a RcloneClient,
+    ctrl: &'a TransferController,
+    skipped_stages: &'a [String],
+}
+
+/// 전송 경로의 실제 rclone 대상(fs, is_bridge)
+#[derive(Clone, Copy)]
+struct FsRef<'a> {
+    fs: &'a str,
+    is_local_bridge: bool,
+}
+
+impl<'a> FsRef<'a> {
+    fn from_endpoint(ep: &'a CloudEndpoint) -> Self {
+        Self {
+            fs: &ep.fs,
+            is_local_bridge: ep.is_local_bridge,
+        }
+    }
+
+    fn resolve(&self, rel: &str) -> (String, String) {
+        security::resolve_bridge_rclone_target(self.fs, self.is_local_bridge, rel)
+    }
+}
+
+struct SourceDeleteMeta {
+    size: i64,
+    verified: bool,
+    method: String,
+    hash_algo: Option<String>,
+    hash_short: Option<String>,
+    cloud_sync_state: String,
+    kept_local_after_evict: bool,
+    note: String,
+    log_prefix: String,
+}
+
 fn emit_log(app: &AppHandle, msg: impl Into<String>) {
     let _ = app.emit("transfer-log", msg.into());
 }
@@ -469,6 +509,156 @@ fn emit_dst_updated(app: &AppHandle, dst_fs: &str, dst_dir: &str) {
 
 fn short_hash(hash: &str) -> String {
     hash.chars().take(10).collect()
+}
+
+fn basename(rel: &str) -> String {
+    Path::new(rel)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| rel.to_string())
+}
+
+async fn ep_copy_file(
+    rclone: &RcloneClient,
+    src: FsRef<'_>,
+    src_rel: &str,
+    dst: FsRef<'_>,
+    dst_rel: &str,
+) -> Result<i64, String> {
+    let (s_fs, s_rel) = src.resolve(src_rel);
+    let (d_fs, d_rel) = dst.resolve(dst_rel);
+    rclone.copy_file(&s_fs, &s_rel, &d_fs, &d_rel).await
+}
+
+async fn ep_move_file(
+    rclone: &RcloneClient,
+    src: FsRef<'_>,
+    src_rel: &str,
+    dst: FsRef<'_>,
+    dst_rel: &str,
+) -> Result<i64, String> {
+    let (s_fs, s_rel) = src.resolve(src_rel);
+    let (d_fs, d_rel) = dst.resolve(dst_rel);
+    rclone.move_file(&s_fs, &s_rel, &d_fs, &d_rel).await
+}
+
+async fn ep_stat_file(
+    rclone: &RcloneClient,
+    ep: FsRef<'_>,
+    rel: &str,
+    hash_type: Option<&str>,
+) -> Result<Option<FileStat>, String> {
+    let (e_fs, e_rel) = ep.resolve(rel);
+    rclone.stat_file(&e_fs, &e_rel, hash_type).await
+}
+
+async fn ep_stat_any(
+    rclone: &RcloneClient,
+    ep: FsRef<'_>,
+    rel: &str,
+) -> Result<Option<FileStat>, String> {
+    let (e_fs, e_rel) = ep.resolve(rel);
+    rclone.stat_any(&e_fs, &e_rel).await
+}
+
+async fn ep_delete_file(rclone: &RcloneClient, ep: FsRef<'_>, rel: &str) -> Result<(), String> {
+    let (e_fs, e_rel) = ep.resolve(rel);
+    rclone.delete_file(&e_fs, &e_rel).await
+}
+
+async fn ep_rmdirs(rclone: &RcloneClient, ep: FsRef<'_>, dir: &str) -> Result<(), String> {
+    let (e_fs, e_dir) = ep.resolve(dir);
+    if e_dir.is_empty() && ep.is_local_bridge && (dir == "Desktop" || dir == "Documents") {
+        // iCloud 공식 연결 폴더 루트 자체는 삭제하지 않음
+        return Ok(());
+    }
+    rclone.rmdirs(&e_fs, &e_dir, false).await
+}
+
+/// 충돌 건너뛰기 공통 기록 헬퍼 (중복 제거)
+fn record_conflict_skip(
+    app: &AppHandle,
+    report: &mut TransferReport,
+    dir_protected_counts: &mut HashMap<String, usize>,
+    task: FileTask,
+) {
+    if let Some(dir) = &task.origin_dir {
+        *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
+    }
+    emit_log(
+        app,
+        format!(
+            "  ⏭️ [충돌 건너뛰기] 이미 존재하는 도착지 파일 유지: {}",
+            task.dst_rel
+        ),
+    );
+    report.push(VerificationItemRecord {
+        src_rel: task.src_rel,
+        dst_rel: task.dst_rel,
+        size: task.size as i64,
+        verified: false,
+        method: "충돌 건너뛰기".into(),
+        hash_algo: None,
+        hash_short: None,
+        source_action: "kept".into(),
+        cloud_sync_state: "na".into(),
+        skipped: true,
+        kept_local_after_evict: false,
+        note: "도착지에 동일 파일이 있어 덮어쓰지 않고 건너뜀".into(),
+    });
+}
+
+/// 검증 통과 후 출발지 원본 삭제 및 실패 시 보호 기록 공통 헬퍼 (중복 제거)
+async fn commit_source_delete(
+    ctx: &TransferCtx<'_>,
+    src: FsRef<'_>,
+    task: FileTask,
+    meta: SourceDeleteMeta,
+    dir_protected_counts: &mut HashMap<String, usize>,
+    report: &mut TransferReport,
+) {
+    match ep_delete_file(ctx.rclone, src, &task.src_rel).await {
+        Ok(()) => {
+            emit_log(ctx.app, format!("  🗑️ {}: {}", meta.log_prefix, task.src_rel));
+            report.push(VerificationItemRecord {
+                src_rel: task.src_rel,
+                dst_rel: task.dst_rel,
+                size: meta.size,
+                verified: meta.verified,
+                method: meta.method,
+                hash_algo: meta.hash_algo,
+                hash_short: meta.hash_short,
+                source_action: "deleted".into(),
+                cloud_sync_state: meta.cloud_sync_state,
+                skipped: false,
+                kept_local_after_evict: meta.kept_local_after_evict,
+                note: meta.note,
+            });
+        }
+        Err(e) => {
+            if let Some(dir) = &task.origin_dir {
+                *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
+            }
+            emit_log(
+                ctx.app,
+                format!("  ⚠️ 원본 삭제 실패(도착지 사본은 안전): {} ({e})", task.src_rel),
+            );
+            report.push(VerificationItemRecord {
+                src_rel: task.src_rel,
+                dst_rel: task.dst_rel,
+                size: meta.size,
+                verified: meta.verified,
+                method: meta.method,
+                hash_algo: meta.hash_algo,
+                hash_short: meta.hash_short,
+                source_action: "protected".into(),
+                cloud_sync_state: meta.cloud_sync_state,
+                skipped: false,
+                kept_local_after_evict: meta.kept_local_after_evict,
+                note: format!("원본 삭제 오류: {e}"),
+            });
+        }
+    }
 }
 
 /// 출발지·도착지 FileStat 비교 핵심 판정기 (실용형 정책: 공통 해시 있으면 암호학적 해시 대조, 없으면 크기·존재 검증; 가상 문서 Size<0은 원본 보호)
@@ -580,17 +770,17 @@ pub fn evaluate_stat_pair(
 /// 도착지 충돌 정책("skip" | "overwrite" | "rename")을 적용해 실제 쓸 목적지 경로와 기존 존재 여부를 결정합니다.
 async fn resolve_conflict_target(
     rclone: &RcloneClient,
-    dst_fs: &str,
+    dst: FsRef<'_>,
     dst_rel: &str,
     policy: &str,
     used_dsts: &mut HashSet<String>,
 ) -> Result<Option<(String, bool)>, String> {
-    let exists = rclone
-        .stat_file(dst_fs, dst_rel, None)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
+    let exists = used_dsts.contains(dst_rel)
+        || ep_stat_any(rclone, dst, dst_rel)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
 
     if !exists {
         used_dsts.insert(dst_rel.to_string());
@@ -620,8 +810,7 @@ async fn resolve_conflict_target(
                 if used_dsts.contains(&cand) {
                     continue;
                 }
-                let cand_exists = rclone
-                    .stat_file(dst_fs, &cand, None)
+                let cand_exists = ep_stat_any(rclone, dst, &cand)
                     .await
                     .ok()
                     .flatten()
@@ -633,7 +822,6 @@ async fn resolve_conflict_target(
             }
             Err(format!("충돌 회피 이름을 생성하지 못했습니다: {dst_rel}"))
         }
-        // 기본값 "skip": 확인 없는 덮어쓰기 절대 금지
         _ => Ok(None),
     }
 }
@@ -739,8 +927,7 @@ fn resolve_repaired_dst(
 }
 
 async fn expand_items(
-    app: &AppHandle,
-    rclone: &RcloneClient,
+    ctx: &TransferCtx<'_>,
     src: &CloudEndpoint,
     items: &[TransferItem],
     dst_dir: &str,
@@ -756,7 +943,7 @@ async fn expand_items(
         let clean_item_rel = security::validate_rel_path(&item.rel_path, false)?;
         if !item.is_dir {
             let dst_rel = resolve_repaired_dst(
-                app,
+                ctx.app,
                 &dst_prefix,
                 &clean_name,
                 fix_korean_filenames,
@@ -770,10 +957,10 @@ async fn expand_items(
             });
         } else {
             origin_dirs.push(clean_item_rel.clone());
-            emit_log(app, format!("📂 폴더 스캔 중: {clean_item_rel}"));
+            emit_log(ctx.app, format!("📂 폴더 스캔 중: {clean_item_rel}"));
             let (eff_fs, eff_dir) =
                 security::resolve_bridge_rclone_target(&src.fs, src.is_local_bridge, &clean_item_rel);
-            let entries = rclone.list_dir(&eff_fs, &eff_dir, true).await?;
+            let entries = ctx.rclone.list_dir(&eff_fs, &eff_dir, true).await?;
             let src_base = eff_dir.as_str();
             for e in entries {
                 if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -799,7 +986,7 @@ async fn expand_items(
                 let src_rel = format!("{clean_item_rel}/{inner_sub}");
                 let raw_dst_sub = format!("{clean_name}/{inner_sub}");
                 let dst_rel = resolve_repaired_dst(
-                    app,
+                    ctx.app,
                     &dst_prefix,
                     &raw_dst_sub,
                     fix_korean_filenames,
@@ -820,8 +1007,7 @@ async fn expand_items(
 }
 
 async fn make_next_batch(
-    app: &AppHandle,
-    ctrl: &TransferController,
+    ctx: &TransferCtx<'_>,
     queue: &mut VecDeque<FileTask>,
     guard: &DiskGuardConfig,
     disk_multiplier: u64,
@@ -831,7 +1017,7 @@ async fn make_next_batch(
     let remaining_files = queue.len();
 
     let (avail_buffer, batch_limit, max_files) = if guard.auto_tune {
-        let ewma = ctrl.get_ewma_speed().await;
+        let ewma = ctx.ctrl.get_ewma_speed().await;
         let plan = compute_adaptive_plan(
             space.free_bytes,
             space.total_bytes,
@@ -840,14 +1026,14 @@ async fn make_next_batch(
             remaining_files,
             disk_multiplier,
         );
-        emit_disk_guard_plan(app, &plan);
+        emit_disk_guard_plan(ctx.app, &plan);
         let speed_tag = if plan.speed_measured {
             format!("실측 {:.1} MB/s", plan.speed_bps / MB)
         } else {
             format!("초기 탐색 {:.0} MB/s", plan.speed_bps / MB)
         };
         emit_log(
-            app,
+            ctx.app,
             format!(
                 "🧠 [자동 Disk Guard] SSD {:.1}/{:.0} GB · {} · 잔여 {:.2} GB ({}개, ×{}) → 최적 배치 {:.2} GB | 최소여유 {:.1} GB",
                 plan.free_bytes as f64 / GB,
@@ -871,7 +1057,7 @@ async fn make_next_batch(
         let batch_cap = (guard.batch_gb.max(0.1) * GB) as u64;
         let batch_limit = batch_cap.min(avail_buffer);
         emit_log(
-            app,
+            ctx.app,
             format!(
                 "💾 SSD 여유: {:.2} GB | 실효 배치 한도(×{}): {:.2} GB",
                 space.free_bytes as f64 / GB,
@@ -937,23 +1123,21 @@ async fn try_evict(app: &AppHandle, path: &Path, provider: &str) -> bool {
 
 /// 단일 파일을 복사 후 무결성 검증(크기·해시)하며, 불일치 시 최대 MAX_VERIFY_RETRIES회 자동 재시도합니다.
 async fn verify_with_retries(
-    app: &AppHandle,
-    rclone: &RcloneClient,
-    ctrl: &TransferController,
-    src_fs: &str,
+    ctx: &TransferCtx<'_>,
+    src: FsRef<'_>,
+    dst: FsRef<'_>,
     src_rel: &str,
-    dst_fs: &str,
     dst_rel: &str,
     common_hash: Option<&str>,
     precomputed_src_stat: Option<FileStat>,
 ) -> Result<VerifyOutcome, String> {
     let src_stat = match precomputed_src_stat {
         Some(s) => Some(s),
-        None => rclone.stat_file(src_fs, src_rel, common_hash).await?,
+        None => ep_stat_file(ctx.rclone, src, src_rel, common_hash).await?,
     };
 
     let mut last_outcome = {
-        let dst_stat = rclone.stat_file(dst_fs, dst_rel, common_hash).await?;
+        let dst_stat = ep_stat_file(ctx.rclone, dst, dst_rel, common_hash).await?;
         evaluate_stat_pair(src_stat.as_ref(), dst_stat.as_ref(), common_hash)
     };
 
@@ -961,25 +1145,21 @@ async fn verify_with_retries(
         return Ok(last_outcome);
     }
 
-    let fname = Path::new(dst_rel)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| dst_rel.to_string());
-
+    let fname = basename(dst_rel);
     for attempt in 1..=MAX_VERIFY_RETRIES {
-        if ctrl.cancel_flag.load(Ordering::Relaxed) {
+        if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
         emit_log(
-            app,
+            ctx.app,
             format!(
                 "  🔁 [{fname}] 검증 불일치({}) — 재복사 및 재검증 ({attempt}/{MAX_VERIFY_RETRIES})...",
                 last_outcome.reason
             ),
         );
-        let jobid = rclone.copy_file(src_fs, src_rel, dst_fs, dst_rel).await?;
-        wait_job(rclone, ctrl, jobid).await?;
-        let dst_stat = rclone.stat_file(dst_fs, dst_rel, common_hash).await?;
+        let jobid = ep_copy_file(ctx.rclone, src, src_rel, dst, dst_rel).await?;
+        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+        let dst_stat = ep_stat_file(ctx.rclone, dst, dst_rel, common_hash).await?;
         last_outcome = evaluate_stat_pair(src_stat.as_ref(), dst_stat.as_ref(), common_hash);
         if last_outcome.passed {
             break;
@@ -990,9 +1170,8 @@ async fn verify_with_retries(
 }
 
 async fn cleanup_empty_source_dirs(
-    app: &AppHandle,
-    rclone: &RcloneClient,
-    src_fs: &str,
+    ctx: &TransferCtx<'_>,
+    src: FsRef<'_>,
     origin_dirs: &[String],
     dir_protected_counts: &HashMap<String, usize>,
 ) {
@@ -1000,33 +1179,31 @@ async fn cleanup_empty_source_dirs(
         let protected = dir_protected_counts.get(dir).copied().unwrap_or(0);
         if protected > 0 {
             emit_log(
-                app,
-                format!("  🛡️ 폴더 '{dir}' 내 미검증/보호/건너뜀 파일({protected}건)이 있어 원본 폴더를 유지합니다."),
+                ctx.app,
+                format!(
+                    "  🛡️ 폴더 '{dir}' 내 미검증/보호/건너뜀 파일({protected}건)이 있어 원본 폴더를 유지합니다."
+                ),
             );
             continue;
         }
-        if let Err(e) = rclone.rmdirs(src_fs, dir, false).await {
-            emit_log(app, format!("  ℹ️ 빈 원본 폴더 정리 생략({dir}): {e}"));
+        if let Err(e) = ep_rmdirs(ctx.rclone, src, dir).await {
+            emit_log(ctx.app, format!("  ℹ️ 빈 원본 폴더 정리 생략({dir}): {e}"));
         } else {
-            emit_log(app, format!("  🧹 빈 원본 폴더 정리 완료: {dir}"));
+            emit_log(ctx.app, format!("  🧹 빈 원본 폴더 정리 완료: {dir}"));
         }
     }
 }
 
 /// Mode A ↔ Mode A 2-Phase Commit 무손실 검증 이동
 async fn run_verified_direct_move(
-    app: &AppHandle,
-    rclone: &RcloneClient,
-    ctrl: &TransferController,
+    ctx: &TransferCtx<'_>,
     req: &TransferRequest,
     common_hash: Option<String>,
-    skipped_stages: &[String],
     report: &mut TransferReport,
     created_dsts: &mut Vec<CreatedDstRecord>,
 ) -> Result<(), String> {
     let (tasks, origin_dirs) = expand_items(
-        app,
-        rclone,
+        ctx,
         &req.src,
         &req.items,
         &req.dst_dir,
@@ -1035,14 +1212,16 @@ async fn run_verified_direct_move(
     .await?;
 
     if tasks.is_empty() {
-        emit_log(app, "이동할 파일이 없습니다.");
+        emit_log(ctx.app, "이동할 파일이 없습니다.");
         return Ok(());
     }
 
+    let src_ref = FsRef::from_endpoint(&req.src);
+    let dst_ref = FsRef::from_endpoint(&req.dst);
     let total = tasks.len();
     let total_bytes: u64 = tasks.iter().map(|t| t.size).sum();
     emit_log(
-        app,
+        ctx.app,
         format!(
             "📋 [무손실 검증 이동] 총 {total}개 파일 ({:.2} GB) — 2-Phase Commit 시작",
             total_bytes as f64 / GB
@@ -1051,49 +1230,29 @@ async fn run_verified_direct_move(
 
     // Phase 1: Copy-Only
     emit_stage(
-        app,
+        ctx.app,
         "copy",
         format!("1단계: 전체 파일 복사 중 (0/{total})"),
-        skipped_stages,
+        ctx.skipped_stages,
     );
     let mut copied_tasks: Vec<(FileTask, Option<FileStat>)> = Vec::with_capacity(total);
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
     let mut conflict_used: HashSet<String> = HashSet::new();
 
     for (idx, mut task) in tasks.into_iter().enumerate() {
-        if ctrl.cancel_flag.load(Ordering::Relaxed) {
+        if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
         let Some((resolved_dst, existed_before)) = resolve_conflict_target(
-            rclone,
-            &req.dst.fs,
+            ctx.rclone,
+            dst_ref,
             &task.dst_rel,
             &req.conflict_policy,
             &mut conflict_used,
         )
         .await?
         else {
-            if let Some(dir) = &task.origin_dir {
-                *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-            }
-            emit_log(
-                app,
-                format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 도착지 파일 유지: {}", task.dst_rel),
-            );
-            report.push(VerificationItemRecord {
-                src_rel: task.src_rel,
-                dst_rel: task.dst_rel,
-                size: task.size as i64,
-                verified: false,
-                method: "충돌 건너뛰기".into(),
-                hash_algo: None,
-                hash_short: None,
-                source_action: "kept".into(),
-                cloud_sync_state: "na".into(),
-                skipped: true,
-                kept_local_after_evict: false,
-                note: "도착지에 동일 파일이 있어 덮어쓰지 않고 건너뜀".into(),
-            });
+            record_conflict_skip(ctx.app, report, &mut dir_protected_counts, task);
             continue;
         };
         task.dst_rel = resolved_dst;
@@ -1101,30 +1260,25 @@ async fn run_verified_direct_move(
         if security::is_same_destination(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel) {
             return Err("출발지와 도착지 경로가 동일합니다.".to_string());
         }
-        let fname = Path::new(&task.dst_rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| task.dst_rel.clone());
+        let fname = basename(&task.dst_rel);
         emit_progress(
-            app,
+            ctx.app,
             idx,
             total,
             calc_percent(idx, total, 0.25),
             format!("{}/{total} 복사 중 · {fname}", idx + 1),
         );
 
-        let src_stat = rclone
-            .stat_file(&req.src.fs, &task.src_rel, common_hash.as_deref())
+        let src_stat = ep_stat_file(ctx.rclone, src_ref, &task.src_rel, common_hash.as_deref())
             .await
             .ok()
             .flatten();
 
         let copy_started = Instant::now();
-        let jobid = rclone
-            .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-            .await?;
-        wait_job(rclone, ctrl, jobid).await?;
-        let _ = ctrl
+        let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
+        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+        let _ = ctx
+            .ctrl
             .record_throughput(task.size, copy_started.elapsed().as_secs_f64())
             .await;
 
@@ -1132,7 +1286,7 @@ async fn run_verified_direct_move(
             rel_path: task.dst_rel.clone(),
             existed_before,
         });
-        emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+        emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
         copied_tasks.push((task, src_stat));
     }
 
@@ -1140,30 +1294,27 @@ async fn run_verified_direct_move(
         return Ok(());
     }
     emit_log(
-        app,
+        ctx.app,
         format!("  ✓ 1단계 복사 완료 ({}/{total}개)", copied_tasks.len()),
     );
 
     // Phase 2: Integrity Verification Gate
     let active_total = copied_tasks.len();
     emit_stage(
-        app,
+        ctx.app,
         "verify",
         format!("2단계: 도착지 무결성 검증 중 (0/{active_total})"),
-        skipped_stages,
+        ctx.skipped_stages,
     );
     let mut verified_list: Vec<(FileTask, VerifyOutcome)> = Vec::with_capacity(active_total);
 
     for (idx, (task, src_stat)) in copied_tasks.into_iter().enumerate() {
-        if ctrl.cancel_flag.load(Ordering::Relaxed) {
+        if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
-        let fname = Path::new(&task.dst_rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| task.dst_rel.clone());
+        let fname = basename(&task.dst_rel);
         emit_progress(
-            app,
+            ctx.app,
             idx,
             active_total,
             calc_percent(idx, active_total, 0.60),
@@ -1171,12 +1322,10 @@ async fn run_verified_direct_move(
         );
 
         let outcome = verify_with_retries(
-            app,
-            rclone,
-            ctrl,
-            &req.src.fs,
+            ctx,
+            src_ref,
+            dst_ref,
             &task.src_rel,
-            &req.dst.fs,
             &task.dst_rel,
             common_hash.as_deref(),
             src_stat,
@@ -1190,7 +1339,7 @@ async fn run_verified_direct_move(
                 .map(|h| format!(" ({h}…)"))
                 .unwrap_or_default();
             emit_log(
-                app,
+                ctx.app,
                 format!("  🔍 [검증 통과] {fname} — {}{hash_disp}", outcome.method),
             );
         } else {
@@ -1198,7 +1347,7 @@ async fn run_verified_direct_move(
                 *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
             }
             emit_log(
-                app,
+                ctx.app,
                 format!(
                     "  🛡️ [원본 보호] {fname} — {} ({}) → 출발지 원본을 삭제하지 않습니다.",
                     outcome.method, outcome.reason
@@ -1211,19 +1360,15 @@ async fn run_verified_direct_move(
 
     // Phase 3: Safe Commit
     emit_stage(
-        app,
+        ctx.app,
         "commit",
         "3단계: 검증 통과 파일의 원본 정리 중...",
-        skipped_stages,
+        ctx.skipped_stages,
     );
     for (idx, (task, outcome)) in verified_list.into_iter().enumerate() {
-        let fname = Path::new(&task.dst_rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| task.dst_rel.clone());
-
+        let fname = basename(&task.dst_rel);
         if outcome.passed {
-            if ctrl.cancel_flag.load(Ordering::Relaxed) {
+            if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
                 if let Some(dir) = &task.origin_dir {
                     *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                 }
@@ -1244,54 +1389,31 @@ async fn run_verified_direct_move(
                 continue;
             }
             emit_progress(
-                app,
+                ctx.app,
                 idx,
                 active_total,
                 calc_percent(idx, active_total, 0.88),
                 format!("{}/{active_total} 원본 정리 중 · {fname}", idx + 1),
             );
-            match rclone.delete_file(&req.src.fs, &task.src_rel).await {
-                Ok(()) => {
-                    emit_log(app, format!("  🗑️ 검증 확인 후 원본 삭제 완료: {}", task.src_rel));
-                    report.push(VerificationItemRecord {
-                        src_rel: task.src_rel,
-                        dst_rel: task.dst_rel,
-                        size: outcome.verified_size,
-                        verified: true,
-                        method: outcome.method,
-                        hash_algo: outcome.hash_algo,
-                        hash_short: outcome.hash_short,
-                        source_action: "deleted".into(),
-                        cloud_sync_state: "na".into(),
-                        skipped: false,
-                        kept_local_after_evict: false,
-                        note: outcome.reason,
-                    });
-                }
-                Err(e) => {
-                    if let Some(dir) = &task.origin_dir {
-                        *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                    }
-                    emit_log(
-                        app,
-                        format!("  ⚠️ 원본 삭제 실패(도착지 사본은 안전): {} ({e})", task.src_rel),
-                    );
-                    report.push(VerificationItemRecord {
-                        src_rel: task.src_rel,
-                        dst_rel: task.dst_rel,
-                        size: outcome.verified_size,
-                        verified: true,
-                        method: outcome.method,
-                        hash_algo: outcome.hash_algo,
-                        hash_short: outcome.hash_short,
-                        source_action: "protected".into(),
-                        cloud_sync_state: "na".into(),
-                        skipped: false,
-                        kept_local_after_evict: false,
-                        note: format!("원본 삭제 오류: {e}"),
-                    });
-                }
-            }
+            commit_source_delete(
+                ctx,
+                src_ref,
+                task,
+                SourceDeleteMeta {
+                    size: outcome.verified_size,
+                    verified: true,
+                    method: outcome.method,
+                    hash_algo: outcome.hash_algo,
+                    hash_short: outcome.hash_short,
+                    cloud_sync_state: "na".into(),
+                    kept_local_after_evict: false,
+                    note: outcome.reason,
+                    log_prefix: "검증 확인 후 원본 삭제 완료".into(),
+                },
+                &mut dir_protected_counts,
+                report,
+            )
+            .await;
         } else {
             report.push(VerificationItemRecord {
                 src_rel: task.src_rel,
@@ -1313,26 +1435,22 @@ async fn run_verified_direct_move(
         } else {
             calc_percent(idx + 1, active_total, 0.0)
         };
-        emit_progress(app, idx + 1, active_total, pct, format!("완료: {fname}"));
+        emit_progress(ctx.app, idx + 1, active_total, pct, format!("완료: {fname}"));
     }
 
-    cleanup_empty_source_dirs(app, rclone, &req.src.fs, &origin_dirs, &dir_protected_counts).await;
+    cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
     Ok(())
 }
 
 /// 복사 모드 또는 같은 드라이브 직접 전송 (파일 단위로 충돌 정책 및 한글 보정 적용)
 async fn run_direct(
-    app: &AppHandle,
-    rclone: &RcloneClient,
-    ctrl: &TransferController,
+    ctx: &TransferCtx<'_>,
     req: &TransferRequest,
-    skipped_stages: &[String],
     report: &mut TransferReport,
     created_dsts: &mut Vec<CreatedDstRecord>,
 ) -> Result<(), String> {
     let (tasks, origin_dirs) = expand_items(
-        app,
-        rclone,
+        ctx,
         &req.src,
         &req.items,
         &req.dst_dir,
@@ -1340,8 +1458,10 @@ async fn run_direct(
     )
     .await?;
 
+    let src_ref = FsRef::from_endpoint(&req.src);
+    let dst_ref = FsRef::from_endpoint(&req.dst);
+
     if tasks.is_empty() {
-        // 빈 폴더만 선택된 경우 직접 복사/이동 처리
         let dst_prefix = security::validate_rel_path(&req.dst_dir, true)?;
         let mut used = HashSet::new();
         for item in &req.items {
@@ -1349,21 +1469,23 @@ async fn run_direct(
                 let clean_name = security::validate_single_name(&item.name)?;
                 let clean_rel = security::validate_rel_path(&item.rel_path, false)?;
                 let dst_rel = resolve_repaired_dst(
-                    app,
+                    ctx.app,
                     &dst_prefix,
                     &clean_name,
                     req.guard.fix_korean_filenames,
                     &mut used,
                 )?;
-                let src_full = join_fs_path(&req.src.fs, &clean_rel);
-                let dst_full = join_fs_path(&req.dst.fs, &dst_rel);
+                let (s_fs, s_rel) = src_ref.resolve(&clean_rel);
+                let (d_fs, d_rel) = dst_ref.resolve(&dst_rel);
+                let src_full = join_fs_path(&s_fs, &s_rel);
+                let dst_full = join_fs_path(&d_fs, &d_rel);
                 let jobid = if req.move_mode {
-                    rclone.move_dir(&src_full, &dst_full).await?
+                    ctx.rclone.move_dir(&src_full, &dst_full).await?
                 } else {
-                    rclone.copy_dir(&src_full, &dst_full).await?
+                    ctx.rclone.copy_dir(&src_full, &dst_full).await?
                 };
-                wait_job(rclone, ctrl, jobid).await?;
-                emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+                wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+                emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
             }
         }
         return Ok(());
@@ -1373,45 +1495,25 @@ async fn run_direct(
     let mut conflict_used: HashSet<String> = HashSet::new();
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
 
-    emit_stage(app, "copy", "직접 전송 진행 중...", skipped_stages);
+    emit_stage(ctx.app, "copy", "직접 전송 진행 중...", ctx.skipped_stages);
 
     for (idx, mut task) in tasks.into_iter().enumerate() {
-        if ctrl.cancel_flag.load(Ordering::Relaxed) {
+        if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
 
         let Some((resolved_dst, existed_before)) = resolve_conflict_target(
-            rclone,
-            &req.dst.fs,
+            ctx.rclone,
+            dst_ref,
             &task.dst_rel,
             &req.conflict_policy,
             &mut conflict_used,
         )
         .await?
         else {
-            if let Some(dir) = &task.origin_dir {
-                *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-            }
-            emit_log(
-                app,
-                format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 도착지 파일 유지: {}", task.dst_rel),
-            );
-            report.push(VerificationItemRecord {
-                src_rel: task.src_rel,
-                dst_rel: task.dst_rel,
-                size: task.size as i64,
-                verified: false,
-                method: "충돌 건너뛰기".into(),
-                hash_algo: None,
-                hash_short: None,
-                source_action: "kept".into(),
-                cloud_sync_state: "na".into(),
-                skipped: true,
-                kept_local_after_evict: false,
-                note: "도착지에 동일 파일이 있어 덮어쓰지 않고 건너뜀".into(),
-            });
+            record_conflict_skip(ctx.app, report, &mut dir_protected_counts, task);
             emit_progress(
-                app,
+                ctx.app,
                 idx + 1,
                 total,
                 calc_percent(idx + 1, total, 0.0),
@@ -1425,13 +1527,9 @@ async fn run_direct(
             return Err("출발지와 도착지 경로가 동일합니다.".to_string());
         }
 
-        let fname = Path::new(&task.dst_rel)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| task.dst_rel.clone());
-
+        let fname = basename(&task.dst_rel);
         emit_progress(
-            app,
+            ctx.app,
             idx,
             total,
             calc_percent(idx, total, 0.45),
@@ -1440,16 +1538,13 @@ async fn run_direct(
 
         let t0 = Instant::now();
         let jobid = if req.move_mode {
-            rclone
-                .move_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                .await?
+            ep_move_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
         } else {
-            rclone
-                .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                .await?
+            ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
         };
-        wait_job(rclone, ctrl, jobid).await?;
-        let _ = ctrl
+        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+        let _ = ctx
+            .ctrl
             .record_throughput(task.size, t0.elapsed().as_secs_f64())
             .await;
 
@@ -1457,7 +1552,7 @@ async fn run_direct(
             rel_path: task.dst_rel.clone(),
             existed_before,
         });
-        emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+        emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
 
         report.push(VerificationItemRecord {
             src_rel: task.src_rel,
@@ -1482,33 +1577,34 @@ async fn run_direct(
             note: "직접 전송 완료".into(),
         });
 
-        emit_log(app, format!("  ✓ 완료: {fname}"));
+        emit_log(ctx.app, format!("  ✓ 완료: {fname}"));
         let pct = if idx + 1 == total {
             99
         } else {
             calc_percent(idx + 1, total, 0.0)
         };
-        emit_progress(app, idx + 1, total, pct, format!("{}/{total} 완료 · {fname}", idx + 1));
+        emit_progress(
+            ctx.app,
+            idx + 1,
+            total,
+            pct,
+            format!("{}/{total} 완료 · {fname}", idx + 1),
+        );
     }
 
     if req.move_mode {
-        cleanup_empty_source_dirs(app, rclone, &req.src.fs, &origin_dirs, &dir_protected_counts)
-            .await;
+        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
     }
 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_bridged(
-    app: &AppHandle,
-    rclone: &RcloneClient,
-    ctrl: &TransferController,
+    ctx: &TransferCtx<'_>,
     req: &TransferRequest,
     tasks: Vec<FileTask>,
     origin_dirs: Vec<String>,
     common_hash: Option<String>,
-    skipped_stages: &[String],
     report: &mut TransferReport,
     created_dsts: &mut Vec<CreatedDstRecord>,
 ) -> Result<(), String> {
@@ -1516,6 +1612,8 @@ async fn run_bridged(
     let total = queue.len();
     let mut done: usize = 0;
     let mut written_total: usize = 0;
+    let src_ref = FsRef::from_endpoint(&req.src);
+    let dst_ref = FsRef::from_endpoint(&req.dst);
     let disk_multiplier: u64 = if req.src.is_local_bridge && req.dst.is_local_bridge {
         2
     } else {
@@ -1525,7 +1623,8 @@ async fn run_bridged(
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
     let mut conflict_used: HashSet<String> = HashSet::new();
 
-    let remotes: HashSet<String> = rclone
+    let remotes: HashSet<String> = ctx
+        .rclone
         .list_remotes()
         .await?
         .into_iter()
@@ -1533,92 +1632,82 @@ async fn run_bridged(
         .collect();
 
     while !queue.is_empty() {
-        if ctrl.cancel_flag.load(Ordering::Relaxed) {
+        if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
 
-        let (batch, oversized) =
-            make_next_batch(app, ctrl, &mut queue, &req.guard, disk_multiplier).await;
+        let (batch, oversized) = make_next_batch(ctx, &mut queue, &req.guard, disk_multiplier).await;
 
         if let Some(mut ov) = oversized {
             let fb_src = resolve_fallback_fs(&req.src, &remotes, &req.guard);
             let fb_dst = resolve_fallback_fs(&req.dst, &remotes, &req.guard);
             if let (Some(fs_s), Some(fs_d)) = (fb_src, fb_dst) {
+                let fb_src_ref = FsRef {
+                    fs: &fs_s,
+                    is_local_bridge: false,
+                };
+                let fb_dst_ref = FsRef {
+                    fs: &fs_d,
+                    is_local_bridge: false,
+                };
                 let Some((resolved_dst, existed_before)) = resolve_conflict_target(
-                    rclone,
-                    &fs_d,
+                    ctx.rclone,
+                    fb_dst_ref,
                     &ov.dst_rel,
                     &req.conflict_policy,
                     &mut conflict_used,
                 )
                 .await?
                 else {
-                    if let Some(dir) = &ov.origin_dir {
-                        *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                    }
-                    emit_log(
-                        app,
-                        format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 파일 유지: {}", ov.dst_rel),
-                    );
-                    report.push(VerificationItemRecord {
-                        src_rel: ov.src_rel,
-                        dst_rel: ov.dst_rel,
-                        size: ov.size as i64,
-                        verified: false,
-                        method: "충돌 건너뛰기".into(),
-                        hash_algo: None,
-                        hash_short: None,
-                        source_action: "kept".into(),
-                        cloud_sync_state: "na".into(),
-                        skipped: true,
-                        kept_local_after_evict: false,
-                        note: "도착지에 동일 파일이 있어 건너뜀".into(),
-                    });
+                    record_conflict_skip(ctx.app, report, &mut dir_protected_counts, ov);
                     done += 1;
                     continue;
                 };
                 ov.dst_rel = resolved_dst;
 
-                let ov_name = Path::new(&ov.dst_rel)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ov.dst_rel.clone());
+                let ov_name = basename(&ov.dst_rel);
                 emit_log(
-                    app,
+                    ctx.app,
                     format!(
                         "⚠️ [{}] ({:.2} GB) SSD 버퍼 초과 → Mode A({fs_s} → {fs_d}) 자동 우회",
                         ov.src_rel,
                         ov.size as f64 / GB
                     ),
                 );
-                emit_stage(app, "copy", format!("Mode A 자동 우회 복사: {ov_name}"), skipped_stages);
+                emit_stage(
+                    ctx.app,
+                    "copy",
+                    format!("Mode A 자동 우회 복사: {ov_name}"),
+                    ctx.skipped_stages,
+                );
                 if verify_move {
-                    let fb_hashes_src = rclone.fs_hashes(&fs_s).await;
-                    let fb_hashes_dst = rclone.fs_hashes(&fs_d).await;
-                    let fb_hash = negotiate_common_hash(&fb_hashes_src, &fb_hashes_dst);
-                    let src_stat = rclone
-                        .stat_file(&fs_s, &ov.src_rel, fb_hash.as_deref())
+                    let fb_hash = negotiate_common_hash(
+                        &ctx.rclone.fs_hashes(&fs_s).await,
+                        &ctx.rclone.fs_hashes(&fs_d).await,
+                    );
+                    let src_stat = ep_stat_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_hash.as_deref())
                         .await
                         .ok()
                         .flatten();
-                    let jobid = rclone
-                        .copy_file(&fs_s, &ov.src_rel, &fs_d, &ov.dst_rel)
-                        .await?;
-                    wait_job(rclone, ctrl, jobid).await?;
+                    let jobid = ep_copy_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?;
+                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
                     created_dsts.push(CreatedDstRecord {
                         rel_path: ov.dst_rel.clone(),
                         existed_before,
                     });
-                    emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+                    emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
 
-                    emit_stage(app, "verify", format!("Mode A 우회 무결성 검증: {ov_name}"), skipped_stages);
+                    emit_stage(
+                        ctx.app,
+                        "verify",
+                        format!("Mode A 우회 무결성 검증: {ov_name}"),
+                        ctx.skipped_stages,
+                    );
                     let outcome = verify_with_retries(
-                        app,
-                        rclone,
-                        ctrl,
-                        &fs_s,
+                        ctx,
+                        fb_src_ref,
+                        fb_dst_ref,
                         &ov.src_rel,
-                        &fs_d,
                         &ov.dst_rel,
                         fb_hash.as_deref(),
                         src_stat,
@@ -1626,57 +1715,36 @@ async fn run_bridged(
                     .await?;
 
                     if outcome.passed {
-                        emit_stage(app, "commit", format!("검증 통과 후 원본 삭제: {ov_name}"), skipped_stages);
-                        match rclone.delete_file(&fs_s, &ov.src_rel).await {
-                            Ok(()) => {
-                                emit_log(
-                                    app,
-                                    format!("  🔍 [검증 통과·삭제] {ov_name} — {}", outcome.method),
-                                );
-                                report.push(VerificationItemRecord {
-                                    src_rel: ov.src_rel,
-                                    dst_rel: ov.dst_rel,
-                                    size: outcome.verified_size,
-                                    verified: true,
-                                    method: outcome.method,
-                                    hash_algo: outcome.hash_algo,
-                                    hash_short: outcome.hash_short,
-                                    source_action: "deleted".into(),
-                                    cloud_sync_state: "na".into(),
-                                    skipped: false,
-                                    kept_local_after_evict: false,
-                                    note: format!("Mode A 우회 — {}", outcome.reason),
-                                });
-                            }
-                            Err(e) => {
-                                if let Some(dir) = &ov.origin_dir {
-                                    *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                                }
-                                emit_log(
-                                    app,
-                                    format!("  ⚠️ 원본 삭제 실패(도착지 사본은 안전): {} ({e})", ov.src_rel),
-                                );
-                                report.push(VerificationItemRecord {
-                                    src_rel: ov.src_rel,
-                                    dst_rel: ov.dst_rel,
-                                    size: outcome.verified_size,
-                                    verified: true,
-                                    method: outcome.method,
-                                    hash_algo: outcome.hash_algo,
-                                    hash_short: outcome.hash_short,
-                                    source_action: "protected".into(),
-                                    cloud_sync_state: "na".into(),
-                                    skipped: false,
-                                    kept_local_after_evict: false,
-                                    note: format!("Mode A 우회 원본 삭제 오류: {e}"),
-                                });
-                            }
-                        }
+                        emit_stage(
+                            ctx.app,
+                            "commit",
+                            format!("검증 통과 후 원본 삭제: {ov_name}"),
+                            ctx.skipped_stages,
+                        );
+                        commit_source_delete(
+                            ctx,
+                            fb_src_ref,
+                            ov,
+                            SourceDeleteMeta {
+                                size: outcome.verified_size,
+                                verified: true,
+                                method: outcome.method,
+                                hash_algo: outcome.hash_algo,
+                                hash_short: outcome.hash_short,
+                                cloud_sync_state: "na".into(),
+                                kept_local_after_evict: false,
+                                note: format!("Mode A 우회 — {}", outcome.reason),
+                                log_prefix: "Mode A 우회 검증 통과 후 원본 삭제 완료".into(),
+                            },
+                            &mut dir_protected_counts,
+                            report,
+                        )
+                        .await;
                     } else {
                         if let Some(dir) = &ov.origin_dir {
                             *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                         }
-                        emit_log(app, format!("  🛡️ [원본 보호] {ov_name} — {}", outcome.reason));
+                        emit_log(ctx.app, format!("  🛡️ [원본 보호] {ov_name} — {}", outcome.reason));
                         report.push(VerificationItemRecord {
                             src_rel: ov.src_rel,
                             dst_rel: ov.dst_rel,
@@ -1694,20 +1762,16 @@ async fn run_bridged(
                     }
                 } else {
                     let jobid = if req.move_mode {
-                        rclone
-                            .move_file(&fs_s, &ov.src_rel, &fs_d, &ov.dst_rel)
-                            .await?
+                        ep_move_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?
                     } else {
-                        rclone
-                            .copy_file(&fs_s, &ov.src_rel, &fs_d, &ov.dst_rel)
-                            .await?
+                        ep_copy_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?
                     };
-                    wait_job(rclone, ctrl, jobid).await?;
+                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
                     created_dsts.push(CreatedDstRecord {
                         rel_path: ov.dst_rel.clone(),
                         existed_before,
                     });
-                    emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+                    emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
                     report.push(VerificationItemRecord {
                         src_rel: ov.src_rel,
                         dst_rel: ov.dst_rel,
@@ -1729,7 +1793,7 @@ async fn run_bridged(
                 }
                 done += 1;
                 emit_progress(
-                    app,
+                    ctx.app,
                     done,
                     total,
                     calc_percent(done, total, 0.0),
@@ -1747,7 +1811,7 @@ async fn run_bridged(
 
         let batch_bytes: u64 = batch.iter().map(|t| t.size).sum();
         emit_log(
-            app,
+            ctx.app,
             format!(
                 "📦 배치 시작: {}개 파일 ({:.2} GB)",
                 batch.len(),
@@ -1767,38 +1831,18 @@ async fn run_bridged(
 
             for mut task in batch {
                 let Some((resolved_dst, existed_before)) = resolve_conflict_target(
-                    rclone,
-                    &req.dst.fs,
+                    ctx.rclone,
+                    dst_ref,
                     &task.dst_rel,
                     &req.conflict_policy,
                     &mut conflict_used,
                 )
                 .await?
                 else {
-                    if let Some(dir) = &task.origin_dir {
-                        *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                    }
-                    emit_log(
-                        app,
-                        format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 파일 유지: {}", task.dst_rel),
-                    );
-                    report.push(VerificationItemRecord {
-                        src_rel: task.src_rel,
-                        dst_rel: task.dst_rel,
-                        size: task.size as i64,
-                        verified: false,
-                        method: "충돌 건너뛰기".into(),
-                        hash_algo: None,
-                        hash_short: None,
-                        source_action: "kept".into(),
-                        cloud_sync_state: "na".into(),
-                        skipped: true,
-                        kept_local_after_evict: false,
-                        note: "도착지에 동일 파일이 있어 덮어쓰지 않고 건너뜀".into(),
-                    });
+                    record_conflict_skip(ctx.app, report, &mut dir_protected_counts, task);
                     done += 1;
                     emit_progress(
-                        app,
+                        ctx.app,
                         done,
                         total,
                         calc_percent(done, total, 0.0),
@@ -1809,16 +1853,13 @@ async fn run_bridged(
                 task.dst_rel = resolved_dst;
 
                 let src_local = security::resolve_safe_local_path(src_root, &task.src_rel, false)?;
-                let fname = Path::new(&task.dst_rel)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| task.dst_rel.clone());
+                let fname = basename(&task.dst_rel);
                 let was_local =
                     macos_bridge::is_downloaded_locally(&src_local.to_string_lossy()).await;
 
-                emit_stage(app, "copy", format!("원격 업로드 중: {fname}"), skipped_stages);
+                emit_stage(ctx.app, "copy", format!("원격 업로드 중: {fname}"), ctx.skipped_stages);
                 emit_progress(
-                    app,
+                    ctx.app,
                     done,
                     total,
                     calc_percent(done, total, 0.30),
@@ -1827,40 +1868,37 @@ async fn run_bridged(
 
                 if verify_move {
                     let file_t0 = Instant::now();
-                    let jobid = rclone
-                        .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                        .await?;
-                    wait_job(rclone, ctrl, jobid).await?;
+                    let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
+                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
                     batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
-                    let _ = ctrl
+                    let _ = ctx
+                        .ctrl
                         .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                         .await;
                     created_dsts.push(CreatedDstRecord {
                         rel_path: task.dst_rel.clone(),
                         existed_before,
                     });
-                    emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+                    emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
 
                     emit_stage(
-                        app,
+                        ctx.app,
                         "verify",
                         format!("로컬↔원격 해시 검증 중: {fname}"),
-                        skipped_stages,
+                        ctx.skipped_stages,
                     );
                     emit_progress(
-                        app,
+                        ctx.app,
                         done,
                         total,
                         calc_percent(done, total, 0.65),
                         format!("{}/{total} 해시 무결성 검증 중 · {fname}", done + 1),
                     );
                     let outcome = verify_with_retries(
-                        app,
-                        rclone,
-                        ctrl,
-                        &req.src.fs,
+                        ctx,
+                        src_ref,
+                        dst_ref,
                         &task.src_rel,
-                        &req.dst.fs,
                         &task.dst_rel,
                         common_hash.as_deref(),
                         None,
@@ -1874,84 +1912,54 @@ async fn run_bridged(
                             .map(|h| format!(" ({h}…)"))
                             .unwrap_or_default();
                         emit_log(
-                            app,
+                            ctx.app,
                             format!("  🔍 [검증 통과] {fname} — {}{hash_disp}", outcome.method),
                         );
                         emit_stage(
-                            app,
+                            ctx.app,
                             "commit",
                             format!("검증 완료 후 원본 삭제: {fname}"),
-                            skipped_stages,
+                            ctx.skipped_stages,
                         );
                         emit_progress(
-                            app,
+                            ctx.app,
                             done,
                             total,
                             calc_percent(done, total, 0.88),
                             format!("{}/{total} 원본 정리 중 · {fname}", done + 1),
                         );
-                        match rclone.delete_file(&req.src.fs, &task.src_rel).await {
-                            Ok(()) => {
-                                emit_log(
-                                    app,
-                                    format!("  🗑️ 검증 확인 후 원본 삭제 완료: {}", task.src_rel),
-                                );
-                                report.push(VerificationItemRecord {
-                                    src_rel: task.src_rel,
-                                    dst_rel: task.dst_rel,
-                                    size: outcome.verified_size,
-                                    verified: true,
-                                    method: outcome.method,
-                                    hash_algo: outcome.hash_algo,
-                                    hash_short: outcome.hash_short,
-                                    source_action: "deleted".into(),
-                                    cloud_sync_state: "na".into(),
-                                    skipped: false,
-                                    kept_local_after_evict: false,
-                                    note: outcome.reason,
-                                });
-                            }
-                            Err(e) => {
-                                if let Some(dir) = &task.origin_dir {
-                                    *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                                }
-                                emit_log(
-                                    app,
-                                    format!("  ⚠️ 원본 삭제 실패(도착지 사본은 안전): {} ({e})", task.src_rel),
-                                );
-                                report.push(VerificationItemRecord {
-                                    src_rel: task.src_rel,
-                                    dst_rel: task.dst_rel,
-                                    size: outcome.verified_size,
-                                    verified: true,
-                                    method: outcome.method,
-                                    hash_algo: outcome.hash_algo,
-                                    hash_short: outcome.hash_short,
-                                    source_action: "protected".into(),
-                                    cloud_sync_state: "na".into(),
-                                    skipped: false,
-                                    kept_local_after_evict: false,
-                                    note: format!("원본 삭제 오류: {e}"),
-                                });
-                            }
-                        }
+                        commit_source_delete(
+                            ctx,
+                            src_ref,
+                            task,
+                            SourceDeleteMeta {
+                                size: outcome.verified_size,
+                                verified: true,
+                                method: outcome.method,
+                                hash_algo: outcome.hash_algo,
+                                hash_short: outcome.hash_short,
+                                cloud_sync_state: "na".into(),
+                                kept_local_after_evict: false,
+                                note: outcome.reason,
+                                log_prefix: "검증 확인 후 원본 삭제 완료".into(),
+                            },
+                            &mut dir_protected_counts,
+                            report,
+                        )
+                        .await;
                     } else {
                         if let Some(dir) = &task.origin_dir {
                             *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                         }
                         emit_log(
-                            app,
+                            ctx.app,
                             format!(
                                 "  🛡️ [원본 보호] {fname} — {} ({}) → 출발지 원본 보존",
                                 outcome.method, outcome.reason
                             ),
                         );
-                        let mut kept_local = false;
-                        if !was_local || req.guard.force_evict_after_read {
-                            if !try_evict(app, &src_local, &req.src.provider).await {
-                                kept_local = true;
-                            }
-                        }
+                        let kept_local = (!was_local || req.guard.force_evict_after_read)
+                            && !try_evict(ctx.app, &src_local, &req.src.provider).await;
                         report.push(VerificationItemRecord {
                             src_rel: task.src_rel,
                             dst_rel: task.dst_rel,
@@ -1970,31 +1978,25 @@ async fn run_bridged(
                 } else {
                     let file_t0 = Instant::now();
                     let jobid = if req.move_mode {
-                        rclone
-                            .move_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                            .await?
+                        ep_move_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
                     } else {
-                        rclone
-                            .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                            .await?
+                        ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
                     };
-                    wait_job(rclone, ctrl, jobid).await?;
+                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
                     batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
-                    let _ = ctrl
+                    let _ = ctx
+                        .ctrl
                         .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                         .await;
                     created_dsts.push(CreatedDstRecord {
                         rel_path: task.dst_rel.clone(),
                         existed_before,
                     });
-                    emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+                    emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
 
-                    let mut kept_local = false;
-                    if !req.move_mode && (!was_local || req.guard.force_evict_after_read) {
-                        if !try_evict(app, &src_local, &req.src.provider).await {
-                            kept_local = true;
-                        }
-                    }
+                    let kept_local = !req.move_mode
+                        && (!was_local || req.guard.force_evict_after_read)
+                        && !try_evict(ctx.app, &src_local, &req.src.provider).await;
                     report.push(VerificationItemRecord {
                         src_rel: task.src_rel,
                         dst_rel: task.dst_rel,
@@ -2025,9 +2027,10 @@ async fn run_bridged(
                 } else {
                     calc_percent(done, total, 0.0)
                 };
-                emit_progress(app, done, total, pct, format!("{done}/{total} 완료 · {fname}"));
+                emit_progress(ctx.app, done, total, pct, format!("{done}/{total} 완료 · {fname}"));
             }
-            let _ = ctrl
+            let _ = ctx
+                .ctrl
                 .record_throughput(
                     batch_transferred_bytes,
                     batch_copy_started.elapsed().as_secs_f64(),
@@ -2051,39 +2054,19 @@ async fn run_bridged(
 
         for mut task in batch {
             let Some((resolved_dst, existed_before)) = resolve_conflict_target(
-                rclone,
-                &req.dst.fs,
+                ctx.rclone,
+                dst_ref,
                 &task.dst_rel,
                 &req.conflict_policy,
                 &mut conflict_used,
             )
             .await?
             else {
-                if let Some(dir) = &task.origin_dir {
-                    *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                }
-                emit_log(
-                    app,
-                    format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 파일 유지: {}", task.dst_rel),
-                );
-                report.push(VerificationItemRecord {
-                    src_rel: task.src_rel,
-                    dst_rel: task.dst_rel,
-                    size: task.size as i64,
-                    verified: false,
-                    method: "충돌 건너뛰기".into(),
-                    hash_algo: None,
-                    hash_short: None,
-                    source_action: "kept".into(),
-                    cloud_sync_state: "na".into(),
-                    skipped: true,
-                    kept_local_after_evict: false,
-                    note: "도착지에 동일 파일이 있어 덮어쓰지 않고 건너뜀".into(),
-                });
+                record_conflict_skip(ctx.app, report, &mut dir_protected_counts, task);
                 done += 1;
                 written_total += 1;
                 emit_progress(
-                    app,
+                    ctx.app,
                     done,
                     total,
                     calc_percent(done, total, 0.0),
@@ -2112,14 +2095,10 @@ async fn run_bridged(
                     .await
                     .map_err(|e| format!("대상 폴더 생성 실패: {e}"))?;
             }
-            let dst_name = dst_local
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| task.dst_rel.clone());
+            let dst_name = basename(&task.dst_rel);
 
             let pre_src_stat = if verify_move && !req.src.is_local_bridge {
-                rclone
-                    .stat_file(&req.src.fs, &task.src_rel, common_hash.as_deref())
+                ep_stat_file(ctx.rclone, src_ref, &task.src_rel, common_hash.as_deref())
                     .await
                     .ok()
                     .flatten()
@@ -2127,21 +2106,20 @@ async fn run_bridged(
                 None
             };
 
-            emit_stage(app, "copy", format!("로컬 브리지 수신 중: {dst_name}"), skipped_stages);
+            emit_stage(ctx.app, "copy", format!("로컬 브리지 수신 중: {dst_name}"), ctx.skipped_stages);
             emit_progress(
-                app,
+                ctx.app,
                 done,
                 total,
                 calc_percent(written_total, total, 0.25),
                 format!("{}/{total} 로컬 쓰기 중 · {dst_name}", written_total + 1),
             );
             let file_t0 = Instant::now();
-            let jobid = rclone
-                .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
-                .await?;
-            wait_job(rclone, ctrl, jobid).await?;
+            let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
+            wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
             case2_transferred_bytes = case2_transferred_bytes.saturating_add(task.size);
-            let _ = ctrl
+            let _ = ctx
+                .ctrl
                 .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                 .await;
 
@@ -2150,37 +2128,34 @@ async fn run_bridged(
                 rel_path: task.dst_rel.clone(),
                 existed_before,
             });
-            emit_dst_updated(app, &req.dst.fs, &req.dst_dir);
+            emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
             emit_progress(
-                app,
+                ctx.app,
                 done,
                 total,
                 calc_percent(written_total.saturating_sub(1), total, 0.50),
                 format!("{written_total}/{total} 로컬 쓰기 완료 · {dst_name}"),
             );
 
-            // 이동 시: 로컬 쓰기 직후(Sync Gate 전) 해시·크기 검증
             let local_verify = if verify_move {
                 emit_stage(
-                    app,
+                    ctx.app,
                     "verify",
                     format!("로컬 사본 해시 검증 중: {dst_name}"),
-                    skipped_stages,
+                    ctx.skipped_stages,
                 );
                 emit_progress(
-                    app,
+                    ctx.app,
                     done,
                     total,
                     calc_percent(written_total.saturating_sub(1), total, 0.62),
                     format!("{written_total}/{total} 로컬 쓰기 완료 · 무결성 검증 중 · {dst_name}"),
                 );
                 let outcome = verify_with_retries(
-                    app,
-                    rclone,
-                    ctrl,
-                    &req.src.fs,
+                    ctx,
+                    src_ref,
+                    dst_ref,
                     &task.src_rel,
-                    &req.dst.fs,
                     &task.dst_rel,
                     common_hash.as_deref(),
                     pre_src_stat,
@@ -2193,12 +2168,12 @@ async fn run_bridged(
                         .map(|h| format!(" ({h}…)"))
                         .unwrap_or_default();
                     emit_log(
-                        app,
+                        ctx.app,
                         format!("  🔍 [로컬 검증 통과] {dst_name} — {}{hash_disp}", outcome.method),
                     );
                 } else {
                     emit_log(
-                        app,
+                        ctx.app,
                         format!(
                             "  🛡️ [원본 보호] {dst_name} 로컬 사본 검증 실패({}) → 원본 삭제를 차단합니다.",
                             outcome.reason
@@ -2212,14 +2187,15 @@ async fn run_bridged(
 
             if let Some(sp) = &src_local {
                 if !req.move_mode && (!was_src_local || req.guard.force_evict_after_read) {
-                    let _ = try_evict(app, sp, &req.src.provider).await;
+                    let _ = try_evict(ctx.app, sp, &req.src.provider).await;
                 }
             }
 
             written_records.push((task, dst_local, local_verify));
         }
 
-        let _ = ctrl
+        let _ = ctx
+            .ctrl
             .record_throughput(
                 case2_transferred_bytes,
                 case2_copy_started.elapsed().as_secs_f64(),
@@ -2231,13 +2207,13 @@ async fn run_bridged(
         }
 
         emit_stage(
-            app,
+            ctx.app,
             "sync_gate",
             format!("[{}] 클라우드 반영 확인 중...", req.dst.label),
-            skipped_stages,
+            ctx.skipped_stages,
         );
         emit_log(
-            app,
+            ctx.app,
             format!(
                 "🔒 Sync Gate: [{}] 클라우드 반영 확인 중 ({}개 파일)...",
                 req.dst.label,
@@ -2246,10 +2222,7 @@ async fn run_bridged(
         );
 
         for (task, dst_local, local_verify) in written_records {
-            let dst_name = dst_local
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| task.dst_rel.clone());
+            let dst_name = basename(&task.dst_rel);
             let expected_sz = local_verify
                 .as_ref()
                 .map(|v| v.verified_size)
@@ -2263,13 +2236,13 @@ async fn run_bridged(
                 } else {
                     None
                 },
-                &ctrl.cancel_flag,
+                &ctx.ctrl.cancel_flag,
                 stall_secs,
                 hard_timeout_secs,
-                |msg| emit_log(app, msg),
+                |msg| emit_log(ctx.app, msg),
                 |elapsed_sec, _info| {
                     emit_progress(
-                        app,
+                        ctx.app,
                         done,
                         total,
                         calc_percent(done, total, 0.78),
@@ -2287,7 +2260,7 @@ async fn run_bridged(
                 }
                 SyncGateResult::Uploaded(info) => {
                     emit_log(
-                        app,
+                        ctx.app,
                         format!(
                             "  ☁️ 클라우드 반영 확인 완료: {dst_name} [{}]",
                             info.diag_summary()
@@ -2316,7 +2289,7 @@ async fn run_bridged(
                             });
                             done += 1;
                             emit_progress(
-                                app,
+                                ctx.app,
                                 done,
                                 total,
                                 calc_percent(done, total, 0.0),
@@ -2329,7 +2302,7 @@ async fn run_bridged(
                         let mut stability_ok = true;
                         if verify_move {
                             tokio::time::sleep(Duration::from_millis(800)).await;
-                            match rclone.stat_file(&req.dst.fs, &task.dst_rel, None).await {
+                            match ep_stat_file(ctx.rclone, dst_ref, &task.dst_rel, None).await {
                                 Ok(Some(st))
                                     if !st.is_dir
                                         && (expected_sz < 0 || st.size == expected_sz) => {}
@@ -2344,7 +2317,7 @@ async fn run_bridged(
                                 *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                             }
                             emit_log(
-                                app,
+                                ctx.app,
                                 format!(
                                     "  🛡️ [원본 보호] {dst_name} 업로드 직후 안정화 재확인 실패 → 원본 보존"
                                 ),
@@ -2365,13 +2338,13 @@ async fn run_bridged(
                             });
                         } else {
                             emit_stage(
-                                app,
+                                ctx.app,
                                 "commit",
                                 format!("검증·업로드 완료 후 원본 삭제: {dst_name}"),
-                                skipped_stages,
+                                ctx.skipped_stages,
                             );
                             emit_progress(
-                                app,
+                                ctx.app,
                                 done,
                                 total,
                                 calc_percent(done, total, 0.90),
@@ -2393,68 +2366,35 @@ async fn run_bridged(
                                     "클라우드 서버 업로드 확인 완료".into(),
                                 ),
                             };
-                            let evicted = try_evict(app, &dst_local, &req.dst.provider).await;
+                            let evicted = try_evict(ctx.app, &dst_local, &req.dst.provider).await;
                             let kept_local = !evicted;
                             let final_note = if kept_local {
                                 format!("{note} · 로컬 사본 유지")
                             } else {
                                 note
                             };
-                            match rclone.delete_file(&req.src.fs, &task.src_rel).await {
-                                Ok(()) => {
-                                    emit_log(
-                                        app,
-                                        format!(
-                                            "  🗑️ 검증·업로드 확인 후 원본 삭제 완료: {}",
-                                            task.src_rel
-                                        ),
-                                    );
-                                    report.push(VerificationItemRecord {
-                                        src_rel: task.src_rel,
-                                        dst_rel: task.dst_rel,
-                                        size: size_val,
-                                        verified: verify_move,
-                                        method,
-                                        hash_algo: algo,
-                                        hash_short: short_h,
-                                        source_action: "deleted".into(),
-                                        cloud_sync_state: "confirmed".into(),
-                                        skipped: false,
-                                        kept_local_after_evict: kept_local,
-                                        note: final_note,
-                                    });
-                                }
-                                Err(e) => {
-                                    if let Some(dir) = &task.origin_dir {
-                                        *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
-                                    }
-                                    emit_log(
-                                        app,
-                                        format!(
-                                            "  ⚠️ 원본 삭제 실패(도착지 사본은 안전): {} ({e})",
-                                            task.src_rel
-                                        ),
-                                    );
-                                    report.push(VerificationItemRecord {
-                                        src_rel: task.src_rel,
-                                        dst_rel: task.dst_rel,
-                                        size: size_val,
-                                        verified: verify_move,
-                                        method,
-                                        hash_algo: algo,
-                                        hash_short: short_h,
-                                        source_action: "protected".into(),
-                                        cloud_sync_state: "confirmed".into(),
-                                        skipped: false,
-                                        kept_local_after_evict: kept_local,
-                                        note: format!("원본 삭제 오류: {e}"),
-                                    });
-                                }
-                            }
+                            commit_source_delete(
+                                ctx,
+                                src_ref,
+                                task,
+                                SourceDeleteMeta {
+                                    size: size_val,
+                                    verified: verify_move,
+                                    method,
+                                    hash_algo: algo,
+                                    hash_short: short_h,
+                                    cloud_sync_state: "confirmed".into(),
+                                    kept_local_after_evict: kept_local,
+                                    note: final_note,
+                                    log_prefix: "검증·업로드 확인 후 원본 삭제 완료".into(),
+                                },
+                                &mut dir_protected_counts,
+                                report,
+                            )
+                            .await;
                         }
                     } else {
-                        // 복사 모드: 업로드 확인 완료 후에만 Evict 시도 (실패해도 복사 성공 유지)
-                        let evicted = try_evict(app, &dst_local, &req.dst.provider).await;
+                        let evicted = try_evict(ctx.app, &dst_local, &req.dst.provider).await;
                         let kept_local = !evicted;
                         report.push(VerificationItemRecord {
                             src_rel: task.src_rel,
@@ -2477,13 +2417,12 @@ async fn run_bridged(
                     }
                 }
                 SyncGateResult::Stalled(info) | SyncGateResult::Timeout(info) => {
-                    // 규칙 준수: 업로드 미확정 시 Evict와 이동 원본 삭제 절대 금지!
                     if req.move_mode {
                         if let Some(dir) = &task.origin_dir {
                             *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                         }
                         emit_log(
-                            app,
+                            ctx.app,
                             format!(
                                 "  🛡️ [원본 보존] {dst_name} — 클라우드 반영 확인 지연으로 Evict 및 출발지 원본 삭제를 건너뜁니다. [{}]",
                                 info.diag_summary()
@@ -2511,9 +2450,8 @@ async fn run_bridged(
                             ),
                         });
                     } else {
-                        // 복사 모드: 로컬 쓰기·크기 확인 완료로 전송은 성공 처리, Evict 생략, 지연 명시
                         emit_log(
-                            app,
+                            ctx.app,
                             format!(
                                 "  ℹ️ [{dst_name}] 로컬 쓰기 완료 — 클라우드 반영 확인 지연으로 Evict를 생략하고 로컬 사본을 유지합니다. [{}]",
                                 info.diag_summary()
@@ -2545,7 +2483,7 @@ async fn run_bridged(
                         }
                     }
                     emit_log(
-                        app,
+                        ctx.app,
                         format!(
                             "  ⚠️ [{dst_name}] 자동 업로드 상태 조회 미지원 — 안전을 위해 Evict 및 이동 원본 삭제는 건너뜁니다. [{}]",
                             info.diag_summary()
@@ -2557,11 +2495,7 @@ async fn run_bridged(
                             v.hash_algo,
                             v.hash_short,
                         ),
-                        None => (
-                            "반영 자동확인 미지원 (해시 검증 없음)".into(),
-                            None,
-                            None,
-                        ),
+                        None => ("반영 자동확인 미지원 (해시 검증 없음)".into(), None, None),
                     };
                     report.push(VerificationItemRecord {
                         src_rel: task.src_rel,
@@ -2593,15 +2527,14 @@ async fn run_bridged(
             } else {
                 calc_percent(done, total, 0.0)
             };
-            emit_progress(app, done, total, pct, format!("{done}/{total} 완료 · {dst_name}"));
+            emit_progress(ctx.app, done, total, pct, format!("{done}/{total} 완료 · {dst_name}"));
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     if verify_move {
-        cleanup_empty_source_dirs(app, rclone, &req.src.fs, &origin_dirs, &dir_protected_counts)
-            .await;
+        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
     }
 
     Ok(())
@@ -2626,6 +2559,13 @@ pub async fn execute_transfer(
     if !req.dst.is_local_bridge {
         skipped_stages.push("sync_gate".to_string());
     }
+
+    let ctx = TransferCtx {
+        app: &app,
+        rclone: &rclone,
+        ctrl: &ctrl,
+        skipped_stages: &skipped_stages,
+    };
 
     emit_log(
         &app,
@@ -2673,35 +2613,16 @@ pub async fn execute_transfer(
 
         if (!req.src.is_local_bridge && !req.dst.is_local_bridge) || same_local_root {
             if verified_move && !same_local_root {
-                run_verified_direct_move(
-                    &app,
-                    &rclone,
-                    &ctrl,
-                    &req,
-                    common_hash,
-                    &skipped_stages,
-                    &mut report,
-                    &mut created_dsts,
-                )
-                .await?;
+                run_verified_direct_move(&ctx, &req, common_hash, &mut report, &mut created_dsts)
+                    .await?;
             } else {
-                run_direct(
-                    &app,
-                    &rclone,
-                    &ctrl,
-                    &req,
-                    &skipped_stages,
-                    &mut report,
-                    &mut created_dsts,
-                )
-                .await?;
+                run_direct(&ctx, &req, &mut report, &mut created_dsts).await?;
             }
             return Ok(());
         }
 
         let (tasks, origin_dirs) = expand_items(
-            &app,
-            &rclone,
+            &ctx,
             &req.src,
             &req.items,
             &req.dst_dir,
@@ -2723,14 +2644,11 @@ pub async fn execute_transfer(
             ),
         );
         run_bridged(
-            &app,
-            &rclone,
-            &ctrl,
+            &ctx,
             &req,
             tasks,
             origin_dirs,
             common_hash,
-            &skipped_stages,
             &mut report,
             &mut created_dsts,
         )
@@ -2933,18 +2851,18 @@ mod tests {
         let m = MB as u64;
 
         let p1 = compute_adaptive_plan(120 * g, 512 * g, Some(40.0 * m as f64), 18 * g, 6, 1);
-        assert!(p1.reserve_bytes >= 20 * g && p1.reserve_bytes <= 21 * g);
-        assert!(p1.batch_limit_bytes >= 5 * g && p1.batch_limit_bytes <= 7 * g);
+        assert!((20 * g..=21 * g).contains(&p1.reserve_bytes));
+        assert!((5 * g..=7 * g).contains(&p1.batch_limit_bytes));
         assert!(p1.speed_measured);
 
         let p2 = compute_adaptive_plan(120 * g, 512 * g, Some(5.0 * m as f64), 10 * g, 2000, 1);
-        assert!(p2.batch_limit_bytes >= 280 * m && p2.batch_limit_bytes <= 330 * m);
+        assert!((280 * m..=330 * m).contains(&p2.batch_limit_bytes));
         assert_eq!(p2.max_files_per_batch, 150);
 
         let p3 = compute_adaptive_plan(12 * g, 256 * g, Some(30.0 * m as f64), 8 * g, 20, 2);
-        assert!(p3.reserve_bytes >= 7 * g && p3.reserve_bytes <= 8 * g);
+        assert!((7 * g..=8 * g).contains(&p3.reserve_bytes));
         assert!(p3.avail_buffer_bytes >= 2 * g);
-        assert!(p3.batch_limit_bytes >= 450 * m && p3.batch_limit_bytes <= 650 * m);
+        assert!((450 * m..=650 * m).contains(&p3.batch_limit_bytes));
 
         let p4 = compute_adaptive_plan((3.2 * GB) as u64, 256 * g, Some(50.0 * m as f64), 2 * g, 5, 1);
         assert_eq!(p4.reserve_bytes, 4 * g);
@@ -3015,7 +2933,7 @@ mod tests {
     fn test_sync_gate_timeouts_never_3600s_for_small_files() {
         let (copy_stall, _) = sync_gate_timeouts(29, false);
         let (move_stall, _) = sync_gate_timeouts(29, true);
-        assert!(copy_stall >= 10.0 && copy_stall <= 20.0);
-        assert!(move_stall >= 45.0 && move_stall <= 90.0);
+        assert!((10.0..=20.0).contains(&copy_stall));
+        assert!((45.0..=90.0).contains(&move_stall));
     }
 }

@@ -368,30 +368,16 @@ pub async fn run_icloud_step(
     })
 }
 
-pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardController) {
-    let mut targets: Vec<(String, String)> = Vec::new();
+/// 마법사 읽기/쓰기 테스트가 공유하는 연결 엔드포인트 목록 수집기: `(표시 라벨, fs, is_bridge)`
+async fn collect_wizard_targets(rclone: &RcloneClient) -> Result<Vec<(String, String, bool)>, String> {
+    let mut targets: Vec<(String, String, bool)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    match rclone.list_remotes().await {
-        Ok(remotes) => {
-            for r in remotes {
-                let clean = r.trim_end_matches(':');
-                let fs = format!("{clean}:");
-                if seen.insert(fs.clone()) {
-                    targets.push((format!("{fs} (Mode A: API)"), fs));
-                }
-            }
-        }
-        Err(e) => {
-            ctrl.release();
-            let _ = app.emit(
-                "wizard-finished",
-                WizardFinishedEvent {
-                    ok: false,
-                    message: format!("Rclone 리모트 목록 조회 실패: {e}"),
-                },
-            );
-            return;
+    for r in rclone.list_remotes().await? {
+        let clean = r.trim_end_matches(':');
+        let fs = format!("{clean}:");
+        if seen.insert(fs.clone()) {
+            targets.push((format!("{fs} (Mode A: API)"), fs, false));
         }
     }
 
@@ -412,10 +398,29 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
                 } else {
                     format!("{title} (Mode B: Bridge)")
                 };
-                targets.push((lbl, b.root));
+                targets.push((lbl, b.root, true));
             }
         }
     }
+
+    Ok(targets)
+}
+
+pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardController) {
+    let targets = match collect_wizard_targets(&rclone).await {
+        Ok(t) => t,
+        Err(e) => {
+            ctrl.release();
+            let _ = app.emit(
+                "wizard-finished",
+                WizardFinishedEvent {
+                    ok: false,
+                    message: format!("Rclone 리모트 목록 조회 실패: {e}"),
+                },
+            );
+            return;
+        }
+    };
 
     if targets.is_empty() {
         ctrl.release();
@@ -443,7 +448,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
     let mut ok_count = 0_usize;
     let mut fail_count = 0_usize;
 
-    for (label, fs) in targets {
+    for (label, fs, is_bridge) in targets {
         match rclone.list_dir(&fs, "", false).await {
             Ok(entries) => {
                 let mut visible_names: HashSet<String> = entries
@@ -453,7 +458,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
                     .map(str::to_string)
                     .collect();
                 // 항목 7: iCloud Drive 루트의 공식 Desktop/Documents 심볼릭 링크도 목록과 동일하게 집계
-                if !fs.ends_with(':') {
+                if is_bridge {
                     let root_p = Path::new(&fs);
                     for linked in ["Desktop", "Documents"] {
                         if security::resolve_icloud_linked_root(root_p, linked).is_some() {
@@ -493,39 +498,7 @@ pub async fn run_test_all(app: AppHandle, rclone: RcloneClient, ctrl: WizardCont
 /// 항목 15: 선택 실행 쓰기 확인 테스트 — 각 연결 루트에 격리된 더미 폴더를 쓰고 목록·업로드 상태·삭제까지 검증 후 완전 정리
 pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardController) {
     ctrl.cancelled.store(false, Ordering::Relaxed);
-    let mut targets: Vec<(String, String, bool)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    if let Ok(remotes) = rclone.list_remotes().await {
-        for r in remotes {
-            let clean = r.trim_end_matches(':');
-            let fs = format!("{clean}:");
-            if seen.insert(fs.clone()) {
-                targets.push((format!("{fs} (Mode A: API)"), fs, false));
-            }
-        }
-    }
-    let bridges = macos_bridge::discover_local_bridges()
-        .await
-        .unwrap_or_default();
-    let bridge_groups: [(&str, Vec<macos_bridge::LocalBridgeInfo>); 3] = [
-        ("Google Drive", bridges.gdrive),
-        ("OneDrive", bridges.onedrive),
-        ("iCloud Drive", bridges.icloud),
-    ];
-    for (title, list) in bridge_groups {
-        let multi = list.len() > 1;
-        for b in list {
-            if seen.insert(b.root.clone()) {
-                let lbl = if multi {
-                    format!("{title} · {} (Mode B: Bridge)", b.name)
-                } else {
-                    format!("{title} (Mode B: Bridge)")
-                };
-                targets.push((lbl, b.root, true));
-            }
-        }
-    }
+    let targets = collect_wizard_targets(&rclone).await.unwrap_or_default();
 
     if targets.is_empty() {
         ctrl.release();
@@ -580,59 +553,35 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
             break;
         }
         let dst_rel = format!("{tag_dir}/{dummy_name}");
-        let copy_res = rclone
-            .copy_file(&tmp_dir.to_string_lossy(), dummy_name, &fs, &dst_rel)
-            .await;
-
         let mut step_ok = false;
-        match copy_res {
-            Ok(jobid) => {
-                // job 완료 대기
-                let mut job_err: Option<String> = None;
-                for _ in 0..60 {
-                    match rclone.job_status(jobid).await {
-                        Ok(st) if st.get("finished").and_then(|v| v.as_bool()).unwrap_or(false) => {
-                            if !st.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                job_err = Some(
-                                    st.get("error")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("쓰기 실패")
-                                        .to_string(),
-                                );
-                            }
-                            break;
-                        }
-                        Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
-                        Err(e) => {
-                            job_err = Some(e);
-                            break;
-                        }
+
+        match rclone
+            .copy_file(&tmp_dir.to_string_lossy(), dummy_name, &fs, &dst_rel)
+            .await
+        {
+            Ok(jobid) => match rclone.wait_job_simple(jobid, 30).await {
+                Ok(()) => match rclone.list_dir(&fs, &tag_dir, false).await {
+                    Ok(list)
+                        if list.iter().any(|e| {
+                            e.get("Name").and_then(|v| v.as_str()) == Some(dummy_name)
+                        }) =>
+                    {
+                        step_ok = true;
                     }
-                }
-                if let Some(err) = job_err {
+                    Ok(_) => {
+                        emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록에서 파일 미확인"));
+                        fail_count += 1;
+                    }
+                    Err(e) => {
+                        emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록 조회 실패: {e}"));
+                        fail_count += 1;
+                    }
+                },
+                Err(err) => {
                     emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 실패: {err}"));
                     fail_count += 1;
-                } else {
-                    // 목록 확인
-                    match rclone.list_dir(&fs, &tag_dir, false).await {
-                        Ok(list)
-                            if list.iter().any(|e| {
-                                e.get("Name").and_then(|v| v.as_str()) == Some(dummy_name)
-                            }) =>
-                        {
-                            step_ok = true;
-                        }
-                        Ok(_) => {
-                            emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록에서 파일 미확인"));
-                            fail_count += 1;
-                        }
-                        Err(e) => {
-                            emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 후 목록 조회 실패: {e}"));
-                            fail_count += 1;
-                        }
-                    }
                 }
-            }
+            },
             Err(e) => {
                 emit_wizard_log(&app, format!("  ❌ {label} — 쓰기 요청 실패: {e}"));
                 fail_count += 1;

@@ -78,13 +78,18 @@ function showConfirm(title, message) {
       backdrop.classList.add("hidden");
       yesBtn.removeEventListener("click", onYes);
       noBtn.removeEventListener("click", onNo);
+      document.removeEventListener("keydown", onKey);
       resolve(ans);
     };
     const onYes = () => cleanup(true);
     const onNo = () => cleanup(false);
+    const onKey = (ev) => {
+      if (ev.key === "Escape") onNo();
+    };
 
     yesBtn.addEventListener("click", onYes);
     noBtn.addEventListener("click", onNo);
+    document.addEventListener("keydown", onKey);
   });
 }
 
@@ -153,6 +158,8 @@ class CloudPaneController {
     this.selectedPaths = new Set();
     this.lastClickedIdx = null;
     this.loadingToken = 0;
+    this.sizeCalcToken = 0;
+    this.dstRefreshTimer = null;
 
     this.selectEl = document.getElementById(`${side}-endpoint`);
     this.upBtn = document.getElementById(`${side}-up`);
@@ -168,7 +175,6 @@ class CloudPaneController {
     this.mkdirBtn = document.getElementById(`${side}-mkdir`);
     this.renameBtn = document.getElementById(`${side}-rename`);
     this.deleteBtn = document.getElementById(`${side}-delete`);
-    this.calculatedSizeText = null;
 
     this.selectEl.addEventListener("change", () => this.onEndpointChange());
     this.upBtn.addEventListener("click", () => this.goUp());
@@ -291,6 +297,14 @@ class CloudPaneController {
     this.crumbsEl.scrollLeft = this.crumbsEl.scrollWidth;
   }
 
+  scheduleQuietRefresh(delayMs = 400) {
+    if (this.dstRefreshTimer) return;
+    this.dstRefreshTimer = setTimeout(() => {
+      this.dstRefreshTimer = null;
+      this.refreshQuiet();
+    }, delayMs);
+  }
+
   async refreshQuiet() {
     if (!this.currentEndpoint) return;
     const myToken = ++this.loadingToken;
@@ -320,7 +334,6 @@ class CloudPaneController {
     const myToken = ++this.loadingToken;
     const showHidden = Boolean(document.getElementById("chk-show-hidden")?.checked);
     this.selectedPaths.clear();
-    this.calculatedSizeText = null;
     this.lastClickedIdx = null;
     this.selectAllEl.checked = false;
     this.renderBreadcrumbs();
@@ -528,8 +541,8 @@ class CloudPaneController {
   }
 
   updateSelectionSummary() {
+    this.sizeCalcToken += 1;
     const selected = this.getSelectedItems();
-    this.calculatedSizeText = null;
     this.renameBtn.disabled = isTransferring || selected.length !== 1;
     this.deleteBtn.disabled = isTransferring || selected.length === 0;
     this.mkdirBtn.disabled = isTransferring || !this.currentEndpoint;
@@ -562,6 +575,7 @@ class CloudPaneController {
   async calculateSelectedSize() {
     const selected = this.getSelectedItems();
     if (!this.currentEndpoint || selected.length === 0) return;
+    const myCalcToken = ++this.sizeCalcToken;
     this.calcSizeBtn.disabled = true;
     this.calcSizeBtn.textContent = "계산 중...";
     try {
@@ -569,15 +583,19 @@ class CloudPaneController {
         ep: this.currentEndpoint,
         items: selected,
       });
+      if (myCalcToken !== this.sizeCalcToken) return;
       this.selectedInfoEl.textContent =
         `폴더 ${res.dir_count}개 · 총 ${formatBytes(res.total_bytes)} (파일 ${res.file_count}개)`;
       this.calcSizeBtn.textContent = "재계산";
     } catch (e) {
+      if (myCalcToken !== this.sizeCalcToken) return;
       this.selectedInfoEl.textContent = "용량 확인 실패";
       this.calcSizeBtn.textContent = "용량 계산";
       showToast(`폴더 용량 계산 실패: ${e}`, "err");
     } finally {
-      this.calcSizeBtn.disabled = false;
+      if (myCalcToken === this.sizeCalcToken) {
+        this.calcSizeBtn.disabled = false;
+      }
     }
   }
 
@@ -675,6 +693,7 @@ const modeEls = {
 };
 
 let isTransferring = false;
+let isPreflighting = false;
 let wizardBusy = false;
 let wizardRemotes = new Set();
 let icloudContinueState = null;
@@ -853,16 +872,22 @@ function renderReportModal(report) {
     if (tabBtns[1]) tabBtns[1].textContent = "✅ 검증 완료";
     if (tabBtns[2]) tabBtns[2].textContent = "🛡️ 원본 보호/주의";
   } else {
+    const isPlainMove = report.report_kind === "move";
     titleEl.textContent = "전송 결과 리포트";
-    subEl.textContent =
-      report.cloud_delayed_count > 0
+    subEl.textContent = isPlainMove
+      ? `총 ${report.total_files}개 항목의 일반 이동 결과입니다. (해시 검증 미사용)`
+      : report.cloud_delayed_count > 0
         ? `총 ${report.total_files}개 중 ${report.completed_count}개 복사 완료 (${report.cloud_delayed_count}개는 클라우드 반영 확인 지연으로 로컬 사본 유지)`
         : `총 ${report.total_files}개 항목의 복사 결과입니다. (복사 모드는 해시 비교를 수행하지 않습니다.)`;
-    algoEl.textContent = "전송 방식: 일반 복사 (해시 검증 없음)";
+    algoEl.textContent = isPlainMove
+      ? "전송 방식: 일반 이동 (해시 검증 없음)"
+      : "전송 방식: 일반 복사 (해시 검증 없음)";
     footEl.textContent =
       report.evict_kept_local_count > 0
         ? `로컬 사본 유지 ${report.evict_kept_local_count}건 — 필요 시 Finder에서 '공간 확보'를 사용해 주세요.`
-        : "복사 모드에서는 출발지 원본을 변경하거나 삭제하지 않습니다.";
+        : isPlainMove
+          ? "동일 드라이브 이동 또는 무결성 검증 비활성 상태로 이동했습니다."
+          : "복사 모드에서는 출발지 원본을 변경하거나 삭제하지 않습니다.";
     if (tabBtns[1]) tabBtns[1].textContent = "✅ 전송 완료";
     if (tabBtns[2]) tabBtns[2].textContent = "⏳ 지연/건너뜀";
   }
@@ -1110,20 +1135,26 @@ function showTransferConfirmModal({ src, dst, items, dstDir, moveMode, preflight
       confirmBtn.removeEventListener("click", onConfirm);
       cancelBtn.removeEventListener("click", onCancel);
       closeX.removeEventListener("click", onCancel);
+      document.removeEventListener("keydown", onKey);
       const selectedRadio = backdrop.querySelector('input[name="tc-policy"]:checked');
       const conflictPolicy = selectedRadio ? selectedRadio.value : "skip";
       resolve({ confirmed, conflictPolicy });
     };
     const onConfirm = () => cleanup(true);
     const onCancel = () => cleanup(false);
+    const onKey = (ev) => {
+      if (ev.key === "Escape") onCancel();
+    };
 
     confirmBtn.addEventListener("click", onConfirm);
     cancelBtn.addEventListener("click", onCancel);
     closeX.addEventListener("click", onCancel);
+    document.addEventListener("keydown", onKey);
   });
 }
 
 async function startTransfer(srcPane, dstPane, moveMode) {
+  if (isTransferring || isPreflighting) return;
   const items = srcPane.getSelectedItems();
   if (items.length === 0) {
     showToast("전송할 파일 또는 폴더를 먼저 선택해 주세요.", "warn");
@@ -1133,6 +1164,7 @@ async function startTransfer(srcPane, dstPane, moveMode) {
 
   const fixKorean = document.getElementById("chk-fix-korean").checked;
   let preflight = { conflicts: [], third_party_evict_notice: false, total_items: items.length, has_dirs: false };
+  isPreflighting = true;
   try {
     preflight = await invoke("check_transfer_conflicts", {
       src: srcPane.currentEndpoint,
@@ -1144,6 +1176,8 @@ async function startTransfer(srcPane, dstPane, moveMode) {
   } catch (e) {
     showToast(String(e), "err");
     return;
+  } finally {
+    isPreflighting = false;
   }
 
   const { confirmed, conflictPolicy } = await showTransferConfirmModal({
@@ -1171,8 +1205,6 @@ async function startTransfer(srcPane, dstPane, moveMode) {
   document.getElementById("btn-open-report").classList.add("hidden");
 
   setTransferBusy(true);
-  const cancelBtn = document.getElementById("btn-cancel");
-  cancelBtn.textContent = "취소";
   const initialSkipped = [];
   if (!moveMode || !guard.verify_before_delete) {
     initialSkipped.push("verify", "commit");
@@ -1568,9 +1600,10 @@ function bindEvents() {
     rightPane.refreshQuiet();
   });
 
-  // 항목 6: 창이 다시 앞으로 올 때 현재 폴더 조용히 새로고침 (앱 외부 삭제/변경 반영)
+  // 항목 6: 창이 다시 앞으로 올 때 현재 폴더 조용히 새로고침 (마법사 OAuth 재기동 중에는 경쟁 방지)
   let focusRefreshTimer = null;
   window.addEventListener("focus", () => {
+    if (!wizardBackdrop.classList.contains("hidden")) return;
     if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
     focusRefreshTimer = setTimeout(() => {
       focusRefreshTimer = null;
@@ -1678,7 +1711,7 @@ async function setupListeners() {
         pane.currentEndpoint.fs === dst_fs &&
         pane.currentPath === (dst_dir || "")
       ) {
-        pane.refreshQuiet();
+        pane.scheduleQuietRefresh(400);
       }
     });
   });
