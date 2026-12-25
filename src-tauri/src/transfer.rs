@@ -1,5 +1,5 @@
 use crate::filename_fix;
-use crate::macos_bridge::{self, SyncGateResult};
+use crate::macos_bridge::{self, format_bytes_human, SyncGateResult, UploadState};
 use crate::rclone::{join_fs_path, negotiate_common_hash, FileStat, RcloneClient};
 use crate::security;
 use serde::{Deserialize, Serialize};
@@ -186,18 +186,31 @@ pub fn compute_adaptive_plan(
     }
 }
 
-/// Sync Gate 대기 임계값 계산:
-/// - 복사: 로컬 쓰기 완료 후 짧은 반영 확인 창(소용량 12초~최대 45초). 지연 시 Evict 생략 후 성공 완료.
-/// - 이동: 원본 보호를 위해 충분한 반영 대기(소용량 60초~최대 300초). 3600초 무한 대기 금지, 지연 시 원본 보존.
-pub fn sync_gate_timeouts(file_size: u64, move_mode: bool) -> (f64, f64) {
+/// Sync Gate 대기 임계값 계산 (BE-1):
+/// - 복사: iCloud 등 File Provider는 실제 업로드(isUploading=true) 중에도 로컬 크기가 먼저 고정되므로
+///   12초 만에 성급히 지연 처리하지 않고 충분한 확인 창(iCloud 60초~, 기타 45초~)을 부여.
+///   진짜 멈춤(Pending 지속)만 stall_secs에서 조기 분리하며, 지연 시 Evict 생략 후 백그라운드 후속 감시.
+/// - 이동: 원본 보호를 위해 충분한 반영 대기(최대 600초, 3600초 무한 대기 금지). 지연 시 원본 보존.
+pub fn sync_gate_timeouts(file_size: u64, move_mode: bool, provider: &str) -> (f64, f64) {
     let size_mb = file_size as f64 / MB;
+    let is_icloud = provider == "icloud";
     if move_mode {
-        let stall = (60.0 + size_mb * 1.5).clamp(60.0, 300.0);
-        let hard = (stall * 2.0).clamp(120.0, 600.0);
+        if is_icloud {
+            let stall = (75.0 + size_mb * 1.5).clamp(75.0, 300.0);
+            let hard = (150.0 + size_mb * 2.5).clamp(150.0, 600.0);
+            (stall, hard)
+        } else {
+            let stall = (60.0 + size_mb * 1.5).clamp(60.0, 300.0);
+            let hard = (120.0 + size_mb * 2.0).clamp(120.0, 600.0);
+            (stall, hard)
+        }
+    } else if is_icloud {
+        let stall = (35.0 + size_mb * 0.5).clamp(35.0, 90.0);
+        let hard = (60.0 + size_mb * 1.2).clamp(60.0, 180.0);
         (stall, hard)
     } else {
-        let stall = (12.0 + size_mb * 0.4).clamp(12.0, 45.0);
-        let hard = stall + 20.0;
+        let stall = (25.0 + size_mb * 0.5).clamp(25.0, 75.0);
+        let hard = (45.0 + size_mb * 1.0).clamp(45.0, 150.0);
         (stall, hard)
     }
 }
@@ -233,6 +246,14 @@ pub struct TransferStageEvent {
 pub struct TransferDstUpdatedEvent {
     pub dst_fs: String,
     pub dst_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DelayedSyncResolvedEvent {
+    pub dst_fs: String,
+    pub dst_dir: String,
+    pub dst_rel: String,
+    pub evicted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,7 +336,12 @@ impl TransferReport {
         }
         if rec.skipped {
             self.skipped_count += 1;
-        } else if rec.verified || !self.verified_move_enabled {
+        } else if self.verified_move_enabled {
+            if rec.verified {
+                self.completed_count += 1;
+            }
+        } else if rec.cloud_sync_state != "delayed" && rec.cloud_sync_state != "unsupported" {
+            // UI-8 & BE-6: 복사 모드에서 반영 지연 항목은 completed_count와 이중 집계하지 않음
             self.completed_count += 1;
         }
         if rec.verified {
@@ -350,6 +376,7 @@ pub struct TransferFinishedEvent {
     pub ok: bool,
     pub cancelled: bool,
     pub move_mode: bool,
+    pub result_status: String, // "ok" | "skipped_only" | "delayed" | "protected" | "cancelled" | "failed"
     pub message: String,
     pub report: Option<TransferReport>,
     pub dst_endpoint: Option<CloudEndpoint>,
@@ -929,14 +956,18 @@ fn resolve_repaired_dst(
 async fn expand_items(
     ctx: &TransferCtx<'_>,
     src: &CloudEndpoint,
+    dst: &CloudEndpoint,
     items: &[TransferItem],
     dst_dir: &str,
     fix_korean_filenames: bool,
+    conflict_policy: &str,
 ) -> Result<(Vec<FileTask>, Vec<String>), String> {
     let mut tasks = Vec::new();
     let mut origin_dirs = Vec::new();
     let mut used_dsts: HashSet<String> = HashSet::new();
+    let mut used_dst_dirs: HashSet<String> = HashSet::new();
     let dst_prefix = security::validate_rel_path(dst_dir, true)?;
+    let dst_ref = FsRef::from_endpoint(dst);
 
     for item in items {
         let clean_name = security::validate_single_name(&item.name)?;
@@ -958,6 +989,69 @@ async fn expand_items(
         } else {
             origin_dirs.push(clean_item_rel.clone());
             emit_log(ctx.app, format!("📂 폴더 스캔 중: {clean_item_rel}"));
+
+            // BE-3: 폴더 충돌 시 'rename' 정책이면 기존 폴더와 섞이지 않도록 도착 폴더 이름 자체를 '폴더 (1)'로 분리
+            let repaired_folder = if fix_korean_filenames {
+                let fx = filename_fix::fix_segment(&clean_name);
+                if fx.changed {
+                    emit_log(
+                        ctx.app,
+                        format!(
+                            "  ✨ 폴더명 자동 보정: '{}' → '{}' ({})",
+                            clean_name,
+                            fx.fixed,
+                            fx.reasons.join(", ")
+                        ),
+                    );
+                }
+                security::validate_single_name(&fx.fixed)?
+            } else {
+                clean_name.clone()
+            };
+            let mut target_folder_name = repaired_folder.clone();
+            if conflict_policy == "rename" {
+                let base_rel = if dst_prefix.is_empty() {
+                    repaired_folder.clone()
+                } else {
+                    format!("{dst_prefix}/{repaired_folder}")
+                };
+                let folder_exists = used_dst_dirs.contains(&base_rel)
+                    || ep_stat_any(ctx.rclone, dst_ref, &base_rel)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if folder_exists {
+                    for i in 1..=9999 {
+                        let cand_name = format!("{repaired_folder} ({i})");
+                        let cand_rel = if dst_prefix.is_empty() {
+                            cand_name.clone()
+                        } else {
+                            format!("{dst_prefix}/{cand_name}")
+                        };
+                        if used_dst_dirs.contains(&cand_rel) {
+                            continue;
+                        }
+                        let exists = ep_stat_any(ctx.rclone, dst_ref, &cand_rel)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if !exists {
+                            emit_log(
+                                ctx.app,
+                                format!("  ℹ️ 폴더 충돌 회피(이름 바꿔 저장): '{repaired_folder}' → '{cand_name}'"),
+                            );
+                            target_folder_name = cand_name;
+                            used_dst_dirs.insert(cand_rel);
+                            break;
+                        }
+                    }
+                } else {
+                    used_dst_dirs.insert(base_rel);
+                }
+            }
+
             let (eff_fs, eff_dir) =
                 security::resolve_bridge_rclone_target(&src.fs, src.is_local_bridge, &clean_item_rel);
             let entries = ctx.rclone.list_dir(&eff_fs, &eff_dir, true).await?;
@@ -984,7 +1078,7 @@ async fn expand_items(
                     safe_raw
                 };
                 let src_rel = format!("{clean_item_rel}/{inner_sub}");
-                let raw_dst_sub = format!("{clean_name}/{inner_sub}");
+                let raw_dst_sub = format!("{target_folder_name}/{inner_sub}");
                 let dst_rel = resolve_repaired_dst(
                     ctx.app,
                     &dst_prefix,
@@ -1035,14 +1129,14 @@ async fn make_next_batch(
         emit_log(
             ctx.app,
             format!(
-                "🧠 [자동 Disk Guard] SSD {:.1}/{:.0} GB · {} · 잔여 {:.2} GB ({}개, ×{}) → 최적 배치 {:.2} GB | 최소여유 {:.1} GB",
+                "🧠 [자동 Disk Guard] SSD {:.1}/{:.0} GB · {} · 잔여 {} ({}개, ×{}) → 최대 배치 한도 {} | 최소여유 {:.1} GB",
                 plan.free_bytes as f64 / GB,
                 plan.total_bytes as f64 / GB,
                 speed_tag,
-                plan.remaining_bytes as f64 / GB,
+                format_bytes_human(plan.remaining_bytes),
                 plan.remaining_files,
                 plan.disk_multiplier,
-                plan.batch_limit_bytes as f64 / GB,
+                format_bytes_human(plan.batch_limit_bytes),
                 plan.reserve_bytes as f64 / GB
             ),
         );
@@ -1059,10 +1153,10 @@ async fn make_next_batch(
         emit_log(
             ctx.app,
             format!(
-                "💾 SSD 여유: {:.2} GB | 실효 배치 한도(×{}): {:.2} GB",
+                "💾 SSD 여유: {:.1} GB | 실효 배치 한도(×{}): {}",
                 space.free_bytes as f64 / GB,
                 disk_multiplier,
-                batch_limit as f64 / GB
+                format_bytes_human(batch_limit)
             ),
         );
         (avail_buffer, batch_limit, MAX_FILES_PER_BRIDGE_BATCH)
@@ -1205,9 +1299,11 @@ async fn run_verified_direct_move(
     let (tasks, origin_dirs) = expand_items(
         ctx,
         &req.src,
+        &req.dst,
         &req.items,
         &req.dst_dir,
         req.guard.fix_korean_filenames,
+        &req.conflict_policy,
     )
     .await?;
 
@@ -1223,8 +1319,8 @@ async fn run_verified_direct_move(
     emit_log(
         ctx.app,
         format!(
-            "📋 [무손실 검증 이동] 총 {total}개 파일 ({:.2} GB) — 2-Phase Commit 시작",
-            total_bytes as f64 / GB
+            "📋 [무손실 검증 이동] 총 {total}개 파일 ({}) — 2-Phase Commit 시작",
+            format_bytes_human(total_bytes)
         ),
     );
 
@@ -1452,9 +1548,11 @@ async fn run_direct(
     let (tasks, origin_dirs) = expand_items(
         ctx,
         &req.src,
+        &req.dst,
         &req.items,
         &req.dst_dir,
         req.guard.fix_korean_filenames,
+        &req.conflict_policy,
     )
     .await?;
 
@@ -1669,9 +1767,9 @@ async fn run_bridged(
                 emit_log(
                     ctx.app,
                     format!(
-                        "⚠️ [{}] ({:.2} GB) SSD 버퍼 초과 → Mode A({fs_s} → {fs_d}) 자동 우회",
+                        "⚠️ [{}] ({}) SSD 버퍼 초과 → Mode A({fs_s} → {fs_d}) 자동 우회",
                         ov.src_rel,
-                        ov.size as f64 / GB
+                        format_bytes_human(ov.size)
                     ),
                 );
                 emit_stage(
@@ -1803,9 +1901,9 @@ async fn run_bridged(
             }
 
             return Err(format!(
-                "파일 '{}'({:.2} GB)이 남은 SSD 안전 버퍼를 초과하며, 우회할 Mode A(Rclone API) 리모트가 없습니다. SSD 여유 공간을 확보해 주세요.",
+                "파일 '{}'({})이 남은 SSD 안전 버퍼를 초과하며, 우회할 Mode A(Rclone API) 리모트가 없습니다. SSD 여유 공간을 확보해 주세요.",
                 ov.src_rel,
-                ov.size as f64 / GB
+                format_bytes_human(ov.size)
             ));
         }
 
@@ -1813,9 +1911,9 @@ async fn run_bridged(
         emit_log(
             ctx.app,
             format!(
-                "📦 배치 시작: {}개 파일 ({:.2} GB)",
+                "📦 배치 시작: {}개 파일 ({})",
                 batch.len(),
-                batch_bytes as f64 / GB
+                format_bytes_human(batch_bytes)
             ),
         );
 
@@ -2227,7 +2325,8 @@ async fn run_bridged(
                 .as_ref()
                 .map(|v| v.verified_size)
                 .unwrap_or(task.size as i64);
-            let (stall_secs, hard_timeout_secs) = sync_gate_timeouts(task.size, req.move_mode);
+            let (stall_secs, hard_timeout_secs) =
+                sync_gate_timeouts(task.size, req.move_mode, &req.dst.provider);
 
             let res = macos_bridge::wait_until_uploaded(
                 &dst_local.to_string_lossy(),
@@ -2262,8 +2361,8 @@ async fn run_bridged(
                     emit_log(
                         ctx.app,
                         format!(
-                            "  ☁️ 클라우드 반영 확인 완료: {dst_name} [{}]",
-                            info.diag_summary()
+                            "  ☁️ 클라우드 반영 확인 완료: {dst_name} ({})",
+                            info.user_summary()
                         ),
                     );
                     if req.move_mode {
@@ -2424,8 +2523,8 @@ async fn run_bridged(
                         emit_log(
                             ctx.app,
                             format!(
-                                "  🛡️ [원본 보존] {dst_name} — 클라우드 반영 확인 지연으로 Evict 및 출발지 원본 삭제를 건너뜁니다. [{}]",
-                                info.diag_summary()
+                                "  🛡️ [원본 보존] {dst_name} — 클라우드 반영 확인 지연으로 Evict 및 출발지 원본 삭제를 건너뜁니다. ({})",
+                                info.user_summary()
                             ),
                         );
                         let (algo, short_h) = match &local_verify {
@@ -2446,23 +2545,36 @@ async fn run_bridged(
                             kept_local_after_evict: true,
                             note: format!(
                                 "도착지 로컬 사본 유지 · 업로드 확인 지연으로 출발지 원본 보존 ({})",
-                                info.diag_summary()
+                                info.user_summary()
                             ),
                         });
                     } else {
                         emit_log(
                             ctx.app,
                             format!(
-                                "  ℹ️ [{dst_name}] 로컬 쓰기 완료 — 클라우드 반영 확인 지연으로 Evict를 생략하고 로컬 사본을 유지합니다. [{}]",
-                                info.diag_summary()
+                                "  ℹ️ [{dst_name}] 로컬 쓰기 완료 — 클라우드 반영 확인 지연으로 로컬 사본을 유지하고 백그라운드에서 반영 완료를 계속 감시합니다. ({})",
+                                info.user_summary()
                             ),
+                        );
+                        spawn_delayed_sync_watcher(
+                            ctx.app.clone(),
+                            dst_local.clone(),
+                            req.dst.fs.clone(),
+                            req.dst_dir.clone(),
+                            task.dst_rel.clone(),
+                            req.dst.provider.clone(),
+                            if expected_sz >= 0 {
+                                Some(expected_sz)
+                            } else {
+                                None
+                            },
                         );
                         report.push(VerificationItemRecord {
                             src_rel: task.src_rel,
                             dst_rel: task.dst_rel,
                             size: task.size as i64,
                             verified: false,
-                            method: "클라우드 반영 확인 지연 (해시 검증 없음)".into(),
+                            method: "로컬 쓰기 완료 · 반영 확인 지연".into(),
                             hash_algo: None,
                             hash_short: None,
                             source_action: "kept".into(),
@@ -2470,8 +2582,8 @@ async fn run_bridged(
                             skipped: false,
                             kept_local_after_evict: true,
                             note: format!(
-                                "로컬 쓰기·크기 확인 완료 · 백그라운드 동기화 진행 중(로컬 사본 유지, {})",
-                                info.diag_summary()
+                                "로컬 쓰기·크기 확인 완료 · 백그라운드 동기화 감시 중 ({})",
+                                info.user_summary()
                             ),
                         });
                     }
@@ -2485,8 +2597,8 @@ async fn run_bridged(
                     emit_log(
                         ctx.app,
                         format!(
-                            "  ⚠️ [{dst_name}] 자동 업로드 상태 조회 미지원 — 안전을 위해 Evict 및 이동 원본 삭제는 건너뜁니다. [{}]",
-                            info.diag_summary()
+                            "  ⚠️ [{dst_name}] 자동 업로드 상태 조회 미지원 — 안전을 위해 Evict 및 이동 원본 삭제는 건너뜁니다. ({})",
+                            info.user_summary()
                         ),
                     );
                     let (method, algo, short_h) = match local_verify {
@@ -2515,7 +2627,7 @@ async fn run_bridged(
                         kept_local_after_evict: true,
                         note: format!(
                             "자동 업로드 확인 미지원으로 안전을 위해 로컬 사본 유지 ({})",
-                            info.diag_summary()
+                            info.user_summary()
                         ),
                     });
                 }
@@ -2538,6 +2650,52 @@ async fn run_bridged(
     }
 
     Ok(())
+}
+
+/// BE-1: 복사 모드에서 Sync Gate가 지연으로 끝난 Mode B 파일을 백그라운드에서 계속 확인하고,
+/// 나중에 클라우드 서버 업로드가 확정되면 목록 갱신 및 (Sync Gate 통과 후) Evict를 수행합니다.
+fn spawn_delayed_sync_watcher(
+    app: AppHandle,
+    dst_local: std::path::PathBuf,
+    dst_fs: String,
+    dst_dir: String,
+    dst_rel: String,
+    provider: String,
+    expected_size: Option<i64>,
+) {
+    tokio::spawn(async move {
+        let path_str = dst_local.to_string_lossy().to_string();
+        let name = basename(&dst_rel);
+        // 5초 간격으로 최대 10분간 후속 업로드 완료 여부를 감시
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let info = macos_bridge::check_upload_state(&path_str, expected_size).await;
+            if !info.exists {
+                return;
+            }
+            if info.state == UploadState::Uploaded {
+                emit_log(
+                    &app,
+                    format!(
+                        "  ☁️ [후속 확인 완료] {name} — 클라우드 서버 반영이 완료되었습니다. ({})",
+                        info.user_summary()
+                    ),
+                );
+                // Sync Gate 통과가 확정된 뒤에만 공식 evictUbiquitousItem 호출
+                let evicted = try_evict(&app, &dst_local, &provider).await;
+                let _ = app.emit(
+                    "delayed-sync-resolved",
+                    DelayedSyncResolvedEvent {
+                        dst_fs,
+                        dst_dir,
+                        dst_rel,
+                        evicted,
+                    },
+                );
+                return;
+            }
+        }
+    });
 }
 
 pub async fn execute_transfer(
@@ -2624,9 +2782,11 @@ pub async fn execute_transfer(
         let (tasks, origin_dirs) = expand_items(
             &ctx,
             &req.src,
+            &req.dst,
             &req.items,
             &req.dst_dir,
             req.guard.fix_korean_filenames,
+            &req.conflict_policy,
         )
         .await?;
         if tasks.is_empty() {
@@ -2638,9 +2798,9 @@ pub async fn execute_transfer(
         emit_log(
             &app,
             format!(
-                "총 {}개 파일 ({:.2} GB) 감지됨",
+                "총 {}개 파일 ({}) 감지됨",
                 tasks.len(),
-                total_bytes as f64 / GB
+                format_bytes_human(total_bytes)
             ),
         );
         run_bridged(
@@ -2662,8 +2822,30 @@ pub async fn execute_transfer(
 
     match outcome {
         Ok(()) => {
-            emit_stage(&app, "done", "작업 완료", &skipped_stages);
-            let summary_msg = if verified_move {
+            let skipped_only = report.total_files > 0 && report.skipped_count == report.total_files;
+            let result_status = if skipped_only {
+                "skipped_only"
+            } else if report.protected_count > 0 {
+                "protected"
+            } else if report.cloud_delayed_count > 0 {
+                "delayed"
+            } else {
+                "ok"
+            };
+
+            let end_stage = match result_status {
+                "skipped_only" => "skipped_only",
+                "delayed" => "delayed",
+                _ => "done",
+            };
+            emit_stage(&app, end_stage, "작업 종료", &skipped_stages);
+
+            let summary_msg = if skipped_only {
+                format!(
+                    "건너뜀: 0개 전송 · {}개 충돌 건너뜀 (기존 도착 파일 유지)",
+                    report.skipped_count
+                )
+            } else if verified_move {
                 if report.protected_count > 0 {
                     format!(
                         "검증 이동 완료: {}/{}개 검증·삭제 완료, {}개 원본 안전 보존 (검증 리포트를 확인해 주세요)",
@@ -2682,8 +2864,8 @@ pub async fn execute_transfer(
                 }
             } else if report.cloud_delayed_count > 0 {
                 format!(
-                    "복사 완료 ({}개): 로컬 쓰기 완료, {}개는 클라우드 반영 확인 지연(로컬 사본 유지)",
-                    report.completed_count, report.cloud_delayed_count
+                    "로컬 쓰기 완료 · 클라우드 반영 확인 지연 {}건 (로컬 사본 유지 · 백그라운드 감시 중)",
+                    report.cloud_delayed_count
                 )
             } else if report.skipped_count > 0 {
                 format!(
@@ -2699,6 +2881,7 @@ pub async fn execute_transfer(
                     ok: true,
                     cancelled: false,
                     move_mode: req.move_mode,
+                    result_status: result_status.to_string(),
                     message: summary_msg,
                     report: Some(report),
                     dst_endpoint: Some(req.dst),
@@ -2724,6 +2907,11 @@ pub async fn execute_transfer(
                     ok: false,
                     cancelled: is_cancel,
                     move_mode: req.move_mode,
+                    result_status: if is_cancel {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    },
                     message: final_msg,
                     report: if report.total_files > 0 {
                         Some(report)
@@ -2924,16 +3112,31 @@ mod tests {
             note: "delayed".into(),
         });
         assert_eq!(cp.verified_count, 0);
-        assert_eq!(cp.completed_count, 1);
+        // UI-8 & BE-6: 반영 지연 파일은 완료와 중복 집계하지 않고 cloud_delayed_count에만 집계
+        assert_eq!(cp.completed_count, 0);
         assert_eq!(cp.cloud_delayed_count, 1);
         assert_eq!(cp.evict_kept_local_count, 1);
     }
 
     #[test]
     fn test_sync_gate_timeouts_never_3600s_for_small_files() {
-        let (copy_stall, _) = sync_gate_timeouts(29, false);
-        let (move_stall, _) = sync_gate_timeouts(29, true);
-        assert!((10.0..=20.0).contains(&copy_stall));
-        assert!((45.0..=90.0).contains(&move_stall));
+        let (ic_copy_stall, ic_copy_hard) = sync_gate_timeouts(29, false, "icloud");
+        let (od_copy_stall, od_copy_hard) = sync_gate_timeouts(29, false, "onedrive");
+        let (ic_move_stall, ic_move_hard) = sync_gate_timeouts(29, true, "icloud");
+        // BE-1: iCloud 소용량 복사가 12초에 성급히 끊기지 않고, 1시간 무한 대기하지도 않아야 함
+        assert!((35.0..=90.0).contains(&ic_copy_stall));
+        assert!((60.0..=180.0).contains(&ic_copy_hard));
+        assert!((25.0..=75.0).contains(&od_copy_stall));
+        assert!((45.0..=150.0).contains(&od_copy_hard));
+        assert!((75.0..=300.0).contains(&ic_move_stall));
+        assert!((150.0..=600.0).contains(&ic_move_hard));
+    }
+
+    #[test]
+    fn test_format_bytes_human_units() {
+        assert_eq!(format_bytes_human(24), "24 B");
+        assert_eq!(format_bytes_human(1024), "1.0 KB");
+        assert_eq!(format_bytes_human(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes_human((1.5 * GB) as u64), "1.5 GB");
     }
 }

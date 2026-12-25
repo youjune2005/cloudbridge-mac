@@ -64,15 +64,24 @@ function showToast(message, kind = "info") {
   }, 3200);
 }
 
-function showConfirm(title, message) {
+function showConfirm(title, message, options = {}) {
+  const {
+    confirmText = "계속 진행",
+    cancelText = "취소",
+    danger = false,
+  } = options;
   return new Promise((resolve) => {
     const backdrop = document.getElementById("confirm-backdrop");
-    document.getElementById("confirm-title").textContent = title;
-    document.getElementById("confirm-message").textContent = message;
-    backdrop.classList.remove("hidden");
-
     const yesBtn = document.getElementById("confirm-yes");
     const noBtn = document.getElementById("confirm-no");
+
+    document.getElementById("confirm-title").textContent = title;
+    document.getElementById("confirm-message").textContent = message;
+    yesBtn.textContent = confirmText;
+    noBtn.textContent = cancelText;
+    yesBtn.classList.toggle("btn-danger-solid", Boolean(danger));
+    yesBtn.classList.toggle("btn-primary", !danger);
+    backdrop.classList.remove("hidden");
 
     const cleanup = (ans) => {
       backdrop.classList.add("hidden");
@@ -274,26 +283,49 @@ class CloudPaneController {
 
   renderBreadcrumbs() {
     this.crumbsEl.innerHTML = "";
+    const fullPathDisplay = this.currentPath ? `/${this.currentPath}` : "/ (루트)";
+    this.crumbsEl.title = fullPathDisplay;
+
     const rootBtn = document.createElement("button");
     rootBtn.className = `crumb ${this.currentPath === "" ? "current" : ""}`;
     rootBtn.textContent = "루트";
+    rootBtn.title = "루트 폴더로 이동";
     rootBtn.addEventListener("click", () => this.navigateTo(""));
     this.crumbsEl.appendChild(rootBtn);
 
     const parts = this.currentPath.split("/").filter(Boolean);
-    parts.forEach((seg, idx) => {
+    const appendSep = () => {
       const sep = document.createElement("span");
       sep.className = "crumb-sep";
       sep.textContent = "/";
       this.crumbsEl.appendChild(sep);
+    };
 
+    // UI-2: 깊은 경로는 중간 세그먼트를 '…'로 접어 현재 폴더명이 앞에서 잘리지 않도록 보장
+    let startIdx = 0;
+    if (parts.length > 3) {
+      appendSep();
+      const hiddenPath = parts.slice(0, parts.length - 2).join("/");
+      const ellBtn = document.createElement("button");
+      ellBtn.className = "crumb crumb-ellipsis";
+      ellBtn.textContent = "…";
+      ellBtn.title = `상위 경로로 이동: /${hiddenPath}`;
+      ellBtn.addEventListener("click", () => this.navigateTo(hiddenPath));
+      this.crumbsEl.appendChild(ellBtn);
+      startIdx = parts.length - 2;
+    }
+
+    for (let idx = startIdx; idx < parts.length; idx++) {
+      const seg = parts[idx];
+      appendSep();
       const target = parts.slice(0, idx + 1).join("/");
       const btn = document.createElement("button");
       btn.className = `crumb ${idx === parts.length - 1 ? "current" : ""}`;
       btn.textContent = seg;
+      btn.title = `/${target}`;
       btn.addEventListener("click", () => this.navigateTo(target));
       this.crumbsEl.appendChild(btn);
-    });
+    }
     this.crumbsEl.scrollLeft = this.crumbsEl.scrollWidth;
   }
 
@@ -390,6 +422,7 @@ class CloudPaneController {
       this.summaryEl.textContent = q
         ? `검색 0개 / 전체 ${this.entries.length}개`
         : `항목 ${this.entries.length}개`;
+      this.selectAllEl.checked = false;
       this.updateSelectionSummary();
       return;
     }
@@ -410,20 +443,31 @@ class CloudPaneController {
 
       const nameCell = createEl("div", "file-name-cell");
       nameCell.appendChild(createEntryIcon(entry.is_dir));
-      const hasReplacement = entry.name.includes("\uFFFD");
-      const displayName = hasReplacement ? `${entry.name} (이름을 읽을 수 없음)` : entry.name;
-      const nameSpan = createEl("span", "entry-name", displayName);
-      nameSpan.title = String(entry.name);
-      nameCell.appendChild(nameSpan);
 
-      // 항목 12: 보정 예정 옆에 전송 후 고쳐질 이름을 목록에서 바로 표시
-      if (entry.needs_name_fix) {
-        const fixLabel = entry.fixed_name
-          ? `✨ 보정 예정 → ${entry.fixed_name}`
-          : "✨ 보정 예정";
-        const fixTag = createEl("span", "fix-tag", fixLabel);
-        fixTag.title = `전송 시 자동 보정: ${entry.name} → ${entry.fixed_name || ""} (${entry.fix_reason || ""})`;
-        nameCell.appendChild(fixTag);
+      // UI-3: 모지바케/NFD 등 보정 대상 파일은 사람이 읽을 수 있는 보정 후 이름을 1순위로 표시하고 원본은 보조 줄에 표시
+      if (entry.needs_name_fix && entry.fixed_name) {
+        const stack = createEl("div", "entry-name-stack");
+        const topLine = createEl("div", "entry-name-top");
+        const fixedSpan = createEl("span", "entry-name", entry.fixed_name);
+        fixedSpan.title = `전송 후 보정 이름: ${entry.fixed_name}\n원래 이름: ${entry.name}\n사유: ${entry.fix_reason || ""}`;
+        const fixTag = createEl("span", "fix-tag", "✨ 보정 예정");
+        fixTag.title = `전송 시 자동 보정: ${entry.name} → ${entry.fixed_name} (${entry.fix_reason || ""})`;
+        topLine.append(fixedSpan, fixTag);
+
+        const origSub = createEl(
+          "span",
+          "entry-orig-sub",
+          `원본: ${entry.name}${entry.fix_reason ? ` (${entry.fix_reason})` : ""}`
+        );
+        origSub.title = `원래 파일명: ${entry.name}`;
+        stack.append(topLine, origSub);
+        nameCell.appendChild(stack);
+      } else {
+        const hasReplacement = entry.name.includes("\uFFFD");
+        const displayName = hasReplacement ? `${entry.name} (이름을 읽을 수 없음)` : entry.name;
+        const nameSpan = createEl("span", "entry-name", displayName);
+        nameSpan.title = String(entry.name);
+        nameCell.appendChild(nameSpan);
       }
 
       if (entry.is_dir) {
@@ -511,6 +555,9 @@ class CloudPaneController {
     this.summaryEl.textContent = q
       ? `검색 ${this.filteredEntries.length}개 / 전체 ${this.entries.length}개`
       : `항목 ${this.entries.length}개`;
+    this.selectAllEl.checked =
+      this.filteredEntries.length > 0 &&
+      this.filteredEntries.every((e) => this.selectedPaths.has(e.rel_path));
     this.updateSelectionSummary();
   }
 
@@ -543,29 +590,52 @@ class CloudPaneController {
   updateSelectionSummary() {
     this.sizeCalcToken += 1;
     const selected = this.getSelectedItems();
+    const hiddenSelected = this.getHiddenSelectedCount();
+
     this.renameBtn.disabled = isTransferring || selected.length !== 1;
     this.deleteBtn.disabled = isTransferring || selected.length === 0;
     this.mkdirBtn.disabled = isTransferring || !this.currentEndpoint;
 
+    // UI-9: 비활성 이유를 툴팁으로 명확히 안내
+    if (isTransferring) {
+      this.renameBtn.title = "전송 중에는 이름을 바꿀 수 없습니다";
+      this.deleteBtn.title = "전송 중에는 삭제할 수 없습니다";
+    } else if (selected.length === 0) {
+      this.renameBtn.title = "항목을 하나 선택하면 이름을 바꿀 수 있습니다";
+      this.deleteBtn.title = "삭제할 항목을 먼저 선택해 주세요";
+    } else if (selected.length > 1) {
+      this.renameBtn.title = "이름 변경은 항목을 하나만 선택했을 때 사용할 수 있습니다";
+      this.deleteBtn.title = `선택한 ${selected.length}개 항목 삭제 (클라우드 원본 삭제)`;
+    } else {
+      this.renameBtn.title = `'${selected[0].name}' 이름 변경`;
+      this.deleteBtn.title = `'${selected[0].name}' 삭제 (클라우드 원본 삭제)`;
+    }
+
+    const hiddenSuffix = hiddenSelected > 0 ? ` · 필터로 숨김 ${hiddenSelected}개(전송 제외)` : "";
     if (selected.length === 0) {
-      this.selectedInfoEl.textContent = "선택 없음";
+      this.selectedInfoEl.textContent =
+        hiddenSelected > 0 ? `선택 없음 (필터로 숨김 ${hiddenSelected}개)` : "선택 없음";
       this.calcSizeBtn.classList.add("hidden");
     } else {
       const dirCount = selected.filter((it) => it.is_dir).length;
       const fileCount = selected.length - dirCount;
       const fileBytes = selected.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
       if (dirCount === 0) {
-        this.selectedInfoEl.textContent = `${fileCount}개 (${formatBytes(fileBytes)})`;
+        this.selectedInfoEl.textContent = `${fileCount}개 (${formatBytes(fileBytes)})${hiddenSuffix}`;
         this.calcSizeBtn.classList.add("hidden");
       } else {
         this.selectedInfoEl.textContent =
-          fileCount === 0
+          (fileCount === 0
             ? `폴더 ${dirCount}개 · 용량 미계산`
-            : `폴더 ${dirCount}개 + 파일 ${fileCount}개 (${formatBytes(fileBytes)}+ · 폴더 미계산)`;
+            : `폴더 ${dirCount}개 + 파일 ${fileCount}개 (${formatBytes(fileBytes)}+ · 폴더 미계산)`) +
+          hiddenSuffix;
         this.calcSizeBtn.classList.remove("hidden");
         this.calcSizeBtn.disabled = false;
         this.calcSizeBtn.textContent = "용량 계산";
       }
+    }
+    if (typeof updateTransferRailButtons === "function") {
+      updateTransferRailButtons();
     }
     if (typeof scheduleAdaptiveGuardPreview === "function") {
       scheduleAdaptiveGuardPreview();
@@ -576,6 +646,8 @@ class CloudPaneController {
     const selected = this.getSelectedItems();
     if (!this.currentEndpoint || selected.length === 0) return;
     const myCalcToken = ++this.sizeCalcToken;
+    const directDirCount = selected.filter((it) => it.is_dir).length;
+    const directFileCount = selected.length - directDirCount;
     this.calcSizeBtn.disabled = true;
     this.calcSizeBtn.textContent = "계산 중...";
     try {
@@ -584,8 +656,14 @@ class CloudPaneController {
         items: selected,
       });
       if (myCalcToken !== this.sizeCalcToken) return;
-      this.selectedInfoEl.textContent =
-        `폴더 ${res.dir_count}개 · 총 ${formatBytes(res.total_bytes)} (파일 ${res.file_count}개)`;
+      // UI-5: 폴더만 선택했을 때와 파일+폴더 혼합 선택했을 때의 합계 대상을 문구로 명확히 구분
+      if (directFileCount === 0) {
+        this.selectedInfoEl.textContent =
+          `선택 폴더 ${res.dir_count}개 · 내부 파일 ${res.file_count}개 (${formatBytes(res.total_bytes)})`;
+      } else {
+        this.selectedInfoEl.textContent =
+          `선택 전체 (폴더 ${res.dir_count}개 + 파일 ${directFileCount}개) · 총 ${formatBytes(res.total_bytes)} (파일 ${res.file_count}개)`;
+      }
       this.calcSizeBtn.textContent = "재계산";
     } catch (e) {
       if (myCalcToken !== this.sizeCalcToken) return;
@@ -603,15 +681,21 @@ class CloudPaneController {
     if (!this.currentEndpoint || isTransferring) return;
     const name = await showPrompt("새 폴더 만들기", "생성할 폴더 이름을 입력해 주세요.", "");
     if (name === null || !name.trim()) return;
+    const trimmed = name.trim();
     try {
       await invoke("create_folder", {
         ep: this.currentEndpoint,
         parentDir: this.currentPath,
-        name: name.trim(),
+        name: trimmed,
       });
-      appendLogLine(logConsole, `📁 새 폴더 생성: ${this.currentEndpoint.label} /${this.currentPath ? `${this.currentPath}/` : ""}${name.trim()}`);
-      showToast(`폴더 '${name.trim()}'을(를) 생성했습니다.`, "ok");
+      const newRel = this.currentPath ? `${this.currentPath}/${trimmed}` : trimmed;
+      appendLogLine(logConsole, `📁 새 폴더 생성: ${this.currentEndpoint.label} /${newRel}`);
+      showToast(`폴더 '${trimmed}'을(를) 생성했습니다.`, "ok");
+      // UI-5: 새 폴더 생성 직후 바로 이름 변경·삭제할 수 있도록 새 폴더를 자동 선택
       await this.refreshQuiet();
+      this.selectedPaths.clear();
+      this.selectedPaths.add(newRel);
+      this.syncRowSelectionUI();
     } catch (e) {
       showToast(`폴더 생성 실패: ${e}`, "err");
     }
@@ -627,16 +711,23 @@ class CloudPaneController {
       item.name
     );
     if (newName === null || !newName.trim() || newName.trim() === item.name) return;
+    const trimmed = newName.trim();
     try {
       await invoke("rename_item", {
         ep: this.currentEndpoint,
         relPath: item.rel_path,
         isDir: item.is_dir,
-        newName: newName.trim(),
+        newName: trimmed,
       });
-      appendLogLine(logConsole, `✏️ 이름 변경: '${item.name}' → '${newName.trim()}'`);
-      showToast(`이름을 '${newName.trim()}'(으)로 변경했습니다.`, "ok");
-      await this.refresh();
+      const slashIdx = item.rel_path.lastIndexOf("/");
+      const newRel = slashIdx >= 0 ? `${item.rel_path.slice(0, slashIdx)}/${trimmed}` : trimmed;
+      appendLogLine(logConsole, `✏️ 이름 변경: '${item.name}' → '${trimmed}'`);
+      showToast(`이름을 '${trimmed}'(으)로 변경했습니다.`, "ok");
+      // UI-5: 이름 변경 후에도 변경된 항목을 선택 상태로 유지
+      await this.refreshQuiet();
+      this.selectedPaths.clear();
+      this.selectedPaths.add(newRel);
+      this.syncRowSelectionUI();
     } catch (e) {
       showToast(`이름 변경 실패: ${e}`, "err");
     }
@@ -645,11 +736,21 @@ class CloudPaneController {
   async deleteSelectedItems() {
     const selected = this.getSelectedItems();
     if (!this.currentEndpoint || selected.length === 0 || isTransferring) return;
+    const hasDir = selected.some((it) => it.is_dir);
     const preview = selected.slice(0, 6).map((it) => `• ${it.name}${it.is_dir ? " (폴더)" : ""}`).join("\n");
     const extra = selected.length > 6 ? `\n… 외 ${selected.length - 6}개` : "";
+    const loc = `${this.currentEndpoint.label} /${this.currentPath || "(루트)"}`;
+    const dirWarn = hasDir
+      ? "\n⚠️ 폴더를 삭제하면 내부의 모든 하위 파일과 폴더도 함께 삭제됩니다."
+      : "";
     const ok = await showConfirm(
-      "항목 삭제 확인",
-      `선택한 ${selected.length}개 항목을 삭제할까요?\n(로컬 캐시 비우기가 아니라 실제 클라우드 항목이 삭제됩니다.)\n\n${preview}${extra}`
+      "클라우드 항목 삭제",
+      `대상 위치: ${loc}\n\n선택한 ${selected.length}개 항목을 삭제할까요?\n(로컬 캐시 비우기가 아니라 실제 클라우드 항목이 삭제됩니다.)${dirWarn}\n\n${preview}${extra}`,
+      {
+        confirmText: "클라우드에서 삭제",
+        cancelText: "취소",
+        danger: true,
+      }
     );
     if (!ok) return;
     try {
@@ -666,7 +767,8 @@ class CloudPaneController {
   }
 
   getSelectedItems() {
-    return this.entries
+    // UI-5 & BE-4: 화면 목록(filteredEntries)에 보이는 항목만 선택·전송·CRUD 대상으로 일치
+    return this.filteredEntries
       .filter((e) => this.selectedPaths.has(e.rel_path))
       .map((e) => ({
         name: e.name,
@@ -674,6 +776,16 @@ class CloudPaneController {
         is_dir: e.is_dir,
         size: e.size,
       }));
+  }
+
+  getHiddenSelectedCount() {
+    const visibleSet = new Set(this.filteredEntries.map((e) => e.rel_path));
+    const entrySet = new Set(this.entries.map((e) => e.rel_path));
+    let count = 0;
+    for (const p of this.selectedPaths) {
+      if (entrySet.has(p) && !visibleSet.has(p)) count += 1;
+    }
+    return count;
   }
 }
 
@@ -709,6 +821,9 @@ function renderAdaptiveGuardPlan(plan) {
   const resEl = document.getElementById("ag-reserve");
   const speedEl = document.getElementById("ag-speed");
   const pillEl = document.getElementById("auto-guard-pill");
+  const selWrap = document.getElementById("ag-selected-wrap");
+  const selSep = document.getElementById("ag-selected-sep");
+  const selEl = document.getElementById("ag-selected");
   if (!batchEl || !resEl) return;
 
   const batchGb = plan.batch_limit_bytes / GB;
@@ -718,10 +833,23 @@ function renderAdaptiveGuardPlan(plan) {
   const availGb = plan.avail_buffer_bytes / GB;
   const speedMb = plan.speed_bps / (1024 * 1024);
 
+  // UI-10: 선택 파일 크기와 '최대 배치 한도'를 화면 문구에서 명확히 구분
+  if (selWrap && selSep && selEl) {
+    if (!isTransferring && plan.remaining_files > 0) {
+      selEl.textContent = plan.remaining_bytes > 0 ? formatBytes(plan.remaining_bytes) : `${plan.remaining_files}개`;
+      selWrap.classList.remove("hidden");
+      selSep.classList.remove("hidden");
+    } else {
+      selWrap.classList.add("hidden");
+      selSep.classList.add("hidden");
+    }
+  }
+
   batchEl.textContent = plan.batch_limit_bytes > 0 ? `${batchGb.toFixed(batchGb < 1 ? 2 : 1)} GB` : "부족";
   resEl.textContent = `${reserveGb.toFixed(1)} GB`;
 
-  if (plan.speed_measured) {
+  // UI-7: 전송 종료/취소 후에는 실시간 속도 칩이 남지 않도록 전송 중에만 표시
+  if (isTransferring && plan.speed_measured) {
     speedEl.textContent = `${speedMb.toFixed(1)} MB/s`;
     speedEl.classList.remove("hidden");
   } else {
@@ -732,11 +860,11 @@ function renderAdaptiveGuardPlan(plan) {
     ? `실측 속도(EWMA): ${speedMb.toFixed(1)} MB/s`
     : `초기 탐색 기준: ${speedMb.toFixed(0)} MB/s (전송 시작 후 실측 자동 보정)`;
   pillEl.title =
-    `적응형 Disk Guard 자동 산출\n` +
+    `적응형 Disk Guard 자동 산출 (한 번에 로컬 버퍼로 처리할 최대 한도)\n` +
     `• Mac SSD: 여유 ${freeGb.toFixed(1)} GB / 전체 ${totalGb.toFixed(0)} GB\n` +
     `• 동적 최소 여유선: ${reserveGb.toFixed(1)} GB (실효 버퍼 ${availGb.toFixed(1)} GB, ×${plan.disk_multiplier})\n` +
     `• ${speedNote}\n` +
-    `• 최적 배치 한도: ${batchGb.toFixed(2)} GB (최대 ${plan.max_files_per_batch}개 파일/배치)`;
+    `• 최대 배치 한도: ${batchGb.toFixed(2)} GB (최대 ${plan.max_files_per_batch}개 파일/배치)`;
 }
 
 async function refreshAdaptiveGuardPreview() {
@@ -778,9 +906,38 @@ function updateStageStepper(stage, skippedStages = []) {
   currentTransferStage = stage;
   const skippedSet = new Set(skippedStages || []);
   const chips = document.querySelectorAll("#stage-stepper .stage-chip");
-  chips.forEach((c) => c.classList.remove("active", "done", "skipped", "cancelled", "failed"));
+  chips.forEach((c) => {
+    c.classList.remove("active", "done", "skipped", "delayed", "cancelled", "failed");
+    const base = c.dataset.baseLabel || c.textContent;
+    if (skippedSet.has(c.dataset.stage) && stage !== "idle") {
+      c.textContent = `${base} (해당 없음)`;
+    } else {
+      c.textContent = base;
+    }
+  });
 
   if (stage === "idle") {
+    return;
+  }
+
+  if (stage === "skipped_only") {
+    chips.forEach((c) => {
+      if (skippedSet.has(c.dataset.stage)) c.classList.add("skipped");
+    });
+    return;
+  }
+
+  if (stage === "delayed") {
+    chips.forEach((c) => {
+      const st = c.dataset.stage;
+      if (skippedSet.has(st)) {
+        c.classList.add("skipped");
+      } else if (st === "sync_gate") {
+        c.classList.add("delayed");
+      } else if (st === "copy" || st === "verify") {
+        c.classList.add("done");
+      }
+    });
     return;
   }
 
@@ -839,14 +996,15 @@ function updateReportTrigger(report) {
       btn.classList.add("ok");
       btn.textContent = `✅ 검증 리포트 (${report.verified_count}/${report.total_files} 확인)`;
     }
+  } else if (report.skipped_count === report.total_files) {
+    btn.classList.add("warn");
+    btn.textContent = `⏭️ 전송 결과 리포트 (건너뜀 ${report.skipped_count}건)`;
+  } else if (report.cloud_delayed_count > 0) {
+    btn.classList.add("warn");
+    btn.textContent = `⏳ 전송 결과 리포트 (반영 지연 ${report.cloud_delayed_count}건)`;
   } else {
-    if (report.cloud_delayed_count > 0) {
-      btn.classList.add("warn");
-      btn.textContent = `⏳ 전송 결과 리포트 (반영 지연 ${report.cloud_delayed_count}건)`;
-    } else {
-      btn.classList.add("ok");
-      btn.textContent = `📋 전송 결과 리포트 (${report.total_files}건)`;
-    }
+    btn.classList.add("ok");
+    btn.textContent = `📋 전송 결과 리포트 (${report.total_files}건)`;
   }
 }
 
@@ -857,10 +1015,12 @@ function renderReportModal(report) {
   const subEl = document.getElementById("report-subtitle");
   const footEl = document.getElementById("report-foot-note");
   const algoEl = document.getElementById("report-algo-pill");
+  const colResultEl = document.getElementById("report-col-result");
   const tabBtns = document.querySelectorAll("#report-filter-tabs .wiz-tab");
 
   if (isVerifiedMove) {
     titleEl.textContent = "무결성 검증 이동 리포트";
+    if (colResultEl) colResultEl.textContent = "검증 결과";
     subEl.textContent =
       report.protected_count > 0
         ? `총 ${report.total_files}개 중 ${report.deleted_count}개 검증·삭제 완료, ${report.protected_count}개는 안전을 위해 원본을 보존했습니다.`
@@ -874,20 +1034,29 @@ function renderReportModal(report) {
   } else {
     const isPlainMove = report.report_kind === "move";
     titleEl.textContent = "전송 결과 리포트";
-    subEl.textContent = isPlainMove
-      ? `총 ${report.total_files}개 항목의 일반 이동 결과입니다. (해시 검증 미사용)`
-      : report.cloud_delayed_count > 0
-        ? `총 ${report.total_files}개 중 ${report.completed_count}개 복사 완료 (${report.cloud_delayed_count}개는 클라우드 반영 확인 지연으로 로컬 사본 유지)`
-        : `총 ${report.total_files}개 항목의 복사 결과입니다. (복사 모드는 해시 비교를 수행하지 않습니다.)`;
+    if (colResultEl) colResultEl.textContent = "전송 / 반영 결과";
+    if (report.skipped_count === report.total_files) {
+      subEl.textContent = `총 ${report.total_files}개 항목 모두 기존 도착지 파일과 이름이 겹쳐 건너뛰었습니다.`;
+    } else if (isPlainMove) {
+      subEl.textContent = `총 ${report.total_files}개 항목의 일반 이동 결과입니다. (해시 검증 미사용)`;
+    } else if (report.cloud_delayed_count > 0) {
+      subEl.textContent = `총 ${report.total_files}개 중 ${report.completed_count}개 반영 완료 · ${report.cloud_delayed_count}개는 로컬 쓰기 완료 후 클라우드 반영 확인 대기 중입니다.`;
+    } else {
+      subEl.textContent = `총 ${report.total_files}개 항목의 복사 결과입니다. (복사 모드는 해시 비교를 수행하지 않습니다.)`;
+    }
     algoEl.textContent = isPlainMove
       ? "전송 방식: 일반 이동 (해시 검증 없음)"
       : "전송 방식: 일반 복사 (해시 검증 없음)";
-    footEl.textContent =
-      report.evict_kept_local_count > 0
-        ? `로컬 사본 유지 ${report.evict_kept_local_count}건 — 필요 시 Finder에서 '공간 확보'를 사용해 주세요.`
-        : isPlainMove
-          ? "동일 드라이브 이동 또는 무결성 검증 비활성 상태로 이동했습니다."
-          : "복사 모드에서는 출발지 원본을 변경하거나 삭제하지 않습니다.";
+    // UI-8: 하단 안내를 실제 Evict·로컬 사본 결과에 정확히 일치시킴
+    if (report.evict_kept_local_count > 0) {
+      footEl.textContent = `로컬 사본 유지 ${report.evict_kept_local_count}건 — 필요 시 Finder에서 '공간 확보'를 사용해 주세요.`;
+    } else if (report.cloud_confirmed_count > 0) {
+      footEl.textContent = "클라우드 반영 확인 후 Mac 로컬 사본을 안전하게 비웠습니다.";
+    } else if (isPlainMove) {
+      footEl.textContent = "동일 드라이브 이동 또는 무결성 검증 비활성 상태로 이동했습니다.";
+    } else {
+      footEl.textContent = "복사 모드에서는 출발지 원본을 변경하거나 삭제하지 않습니다.";
+    }
     if (tabBtns[1]) tabBtns[1].textContent = "✅ 전송 완료";
     if (tabBtns[2]) tabBtns[2].textContent = "⏳ 지연/건너뜀";
   }
@@ -923,27 +1092,33 @@ function renderReportModal(report) {
     : [
         {
           cls: "",
-          label: "전체 대상 파일",
+          label: "전체 대상",
           val: `${report.total_files}개`,
           sub: formatBytes(report.total_bytes),
         },
         {
           cls: report.completed_count > 0 ? "ok" : "",
-          label: "✅ 전송 완료",
+          label: report.cloud_confirmed_count > 0 ? "✅ 전송·반영 완료" : "✅ 전송 완료",
           val: `${report.completed_count}개`,
-          sub: report.skipped_count > 0 ? `충돌 건너뜀 ${report.skipped_count}건` : "해시 검증 없음",
-        },
-        {
-          cls: report.cloud_confirmed_count > 0 ? "ok" : "",
-          label: "☁️ 클라우드 반영 확인",
-          val: `${report.cloud_confirmed_count}개`,
-          sub: report.cloud_confirmed_count > 0 ? "Sync Gate 확인됨" : "해당 없음 또는 대기",
+          sub:
+            report.cloud_confirmed_count > 0
+              ? `클라우드 반영 확인 ${report.cloud_confirmed_count}건`
+              : "해시 검증 없음",
         },
         {
           cls: report.cloud_delayed_count > 0 ? "warn" : "",
           label: "⏳ 반영 확인 지연",
           val: `${report.cloud_delayed_count}개`,
-          sub: report.evict_kept_local_count > 0 ? `로컬 사본 유지 ${report.evict_kept_local_count}건` : "지연 없음",
+          sub:
+            report.cloud_delayed_count > 0
+              ? "로컬 쓰기 완료 · 동기화 대기"
+              : "지연 없음",
+        },
+        {
+          cls: report.skipped_count > 0 ? "warn" : "",
+          label: "⏭️ 충돌 건너뜀",
+          val: `${report.skipped_count}개`,
+          sub: report.skipped_count > 0 ? "기존 도착 파일 유지" : "건너뜀 없음",
         },
       ];
 
@@ -1055,16 +1230,61 @@ function updateSafetyBadge() {
   }
 }
 
+function updateTransferRailButtons() {
+  const leftHasSel = leftPane.getSelectedItems().length > 0 && Boolean(leftPane.currentEndpoint && rightPane.currentEndpoint);
+  const rightHasSel = rightPane.getSelectedItems().length > 0 && Boolean(leftPane.currentEndpoint && rightPane.currentEndpoint);
+
+  const lCopy = document.getElementById("btn-l2r-copy");
+  const lMove = document.getElementById("btn-l2r-move");
+  const rCopy = document.getElementById("btn-r2l-copy");
+  const rMove = document.getElementById("btn-r2l-move");
+
+  lCopy.disabled = isTransferring || !leftHasSel;
+  lMove.disabled = isTransferring || !leftHasSel;
+  rCopy.disabled = isTransferring || !rightHasSel;
+  rMove.disabled = isTransferring || !rightHasSel;
+
+  lCopy.title = leftHasSel ? "좌측에서 우측으로 복사" : "좌측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
+  lMove.title = leftHasSel ? "좌측에서 우측으로 이동" : "좌측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
+  rCopy.title = rightHasSel ? "우측에서 좌측으로 복사" : "우측 드라이브에서 전송할 파일이나 폴더를 먼저 선택해 주세요";
+  rMove.title = rightHasSel ? "우측에서 좌측으로 이동" : "우측 드라이브에서 이동할 파일이나 폴더를 먼저 선택해 주세요";
+}
+
+function updateModeActiveTags(endpoints) {
+  ["gdrive", "onedrive", "icloud"].forEach((prov) => {
+    const tagEl = document.getElementById(`mode-tag-${prov}`);
+    if (!tagEl) return;
+    const ep = endpoints.find((e) => e.provider === prov);
+    tagEl.classList.remove("bridge", "none");
+    if (!ep) {
+      tagEl.textContent = "미연결";
+      tagEl.classList.add("none");
+    } else if (ep.is_local_bridge) {
+      tagEl.textContent = "Mode B";
+      tagEl.classList.add("bridge");
+    } else if (ep.label.includes("미설정")) {
+      tagEl.textContent = "미설정";
+      tagEl.classList.add("none");
+    } else {
+      tagEl.textContent = "Mode A";
+    }
+  });
+}
+
 function setTransferBusy(busy) {
   isTransferring = busy;
-  ["btn-l2r-copy", "btn-l2r-move", "btn-r2l-copy", "btn-r2l-move", "btn-wizard", "btn-rescan"].forEach(
-    (id) => {
-      document.getElementById(id).disabled = busy;
-    }
-  );
+  ["btn-wizard", "btn-rescan"].forEach((id) => {
+    document.getElementById(id).disabled = busy;
+  });
   Object.values(modeEls).forEach((el) => (el.disabled = busy));
   document.getElementById("btn-cancel").disabled = !busy;
   progressFill.classList.toggle("active", busy);
+  if (!busy) {
+    // UI-7: 전송 종료·취소 후 실시간 속도 표시를 즉시 숨김
+    const speedEl = document.getElementById("ag-speed");
+    if (speedEl) speedEl.classList.add("hidden");
+  }
+  updateTransferRailButtons();
   leftPane.updateSelectionSummary();
   rightPane.updateSelectionSummary();
 }
@@ -1072,28 +1292,35 @@ function setTransferBusy(busy) {
 async function reloadAllEndpoints(preferInitial = false) {
   try {
     const endpoints = await invoke("get_endpoints", { modes: getSelectedModes() });
+    updateModeActiveTags(endpoints);
     await Promise.all([
       leftPane.reloadEndpoints(endpoints, preferInitial ? "gdrive" : null),
       rightPane.reloadEndpoints(endpoints, preferInitial ? "onedrive" : null),
     ]);
+    updateTransferRailButtons();
     await refreshAdaptiveGuardPreview();
   } catch (e) {
     showToast(`드라이브 목록 조회 오류: ${e}`, "err");
   }
 }
 
-function showTransferConfirmModal({ src, dst, items, dstDir, moveMode, preflight }) {
+function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, preflight }) {
   return new Promise((resolve) => {
     const backdrop = document.getElementById("transfer-confirm-backdrop");
     const badgeEl = document.getElementById("tc-mode-badge");
     const titleEl = document.getElementById("tc-title");
     const routeEl = document.getElementById("tc-route");
+    const summaryEl = document.getElementById("tc-summary-line");
     const previewEl = document.getElementById("tc-items-preview");
     const moveWarnEl = document.getElementById("tc-move-warn");
     const evictNoticeEl = document.getElementById("tc-evict-notice");
+    const icloudNoticeEl = document.getElementById("tc-icloud-notice");
     const conflictBoxEl = document.getElementById("tc-conflict-box");
     const conflictTitleEl = document.getElementById("tc-conflict-title");
     const conflictListEl = document.getElementById("tc-conflict-list");
+    const skipLbl = document.getElementById("tc-opt-skip-label");
+    const renameLbl = document.getElementById("tc-opt-rename-label");
+    const overLbl = document.getElementById("tc-opt-overwrite-label");
     const confirmBtn = document.getElementById("tc-confirm");
     const cancelBtn = document.getElementById("tc-cancel");
     const closeX = document.getElementById("tc-close-x");
@@ -1103,17 +1330,82 @@ function showTransferConfirmModal({ src, dst, items, dstDir, moveMode, preflight
     titleEl.textContent = moveMode ? "이동 시작 전 확인" : "복사 시작 전 확인";
     confirmBtn.textContent = moveMode ? "이동 시작" : "복사 시작";
 
-    const dstPathDisp = dstDir ? `/${dstDir}` : "/ (루트)";
-    routeEl.textContent = `${src.label}  →  ${dst.label}  ${dstPathDisp}`;
+    // UI-4: 출발·도착 전체 경로를 분리 표시 + 툴팁 제공
+    const srcPathFull = `${src.label}  ${srcDir ? `/${srcDir}` : "/ (루트)"}`;
+    const dstPathFull = `${dst.label}  ${dstDir ? `/${dstDir}` : "/ (루트)"}`;
+    const srcRow = createEl("div", "tc-route-row");
+    srcRow.append(createEl("span", "tc-route-tag", "출발"), createEl("span", "tc-route-path", srcPathFull));
+    srcRow.title = srcPathFull;
+    const dstRow = createEl("div", "tc-route-row");
+    dstRow.append(createEl("span", "tc-route-tag", "도착"), createEl("span", "tc-route-path", dstPathFull));
+    dstRow.title = dstPathFull;
+    routeEl.replaceChildren(srcRow, dstRow);
 
-    const sampleNames = items.slice(0, 4).map((it) => it.name).join(", ");
-    const extra = items.length > 4 ? ` 외 ${items.length - 4}개` : "";
-    previewEl.textContent = `선택 항목 ${items.length}개: ${sampleNames}${extra}`;
+    const previews = (preflight && preflight.item_previews) || [];
+    const dirCount = items.filter((it) => it.is_dir).length;
+    const fileCount = items.length - dirCount;
+    const estFiles = preflight ? preflight.total_files_estimate : fileCount;
+    const estBytes = preflight ? preflight.total_bytes_estimate : items.reduce((s, it) => s + (it.is_dir ? 0 : it.size), 0);
+    const scanDone = preflight ? preflight.dir_scan_complete !== false : dirCount === 0;
+
+    let sumParts = [];
+    if (dirCount > 0) sumParts.push(`폴더 ${dirCount}개`);
+    if (fileCount > 0) sumParts.push(`파일 ${fileCount}개`);
+    const sizeSummary = scanDone
+      ? `총 파일 ${estFiles}개 · ${formatBytes(estBytes)}`
+      : `폴더 포함 · 상세 용량은 전송 시작 후 계산`;
+    summaryEl.textContent = `선택 대상: ${sumParts.join(" + ")} (${sizeSummary})`;
+
+    // UI-3 & UI-4: 항목별 크기, 폴더 규모, 한글 보정 후 도착 이름 표시
+    const pFrag = document.createDocumentFragment();
+    const listSource = previews.length > 0 ? previews : items.map((it) => ({
+      name: it.name,
+      fixed_name: null,
+      fix_reason: null,
+      is_dir: it.is_dir,
+      size: it.size,
+      dir_file_count: null,
+      dir_total_bytes: null,
+    }));
+    listSource.slice(0, 6).forEach((it) => {
+      const line = createEl("div", "tc-item-line");
+      const nameWrap = createEl("span", "tc-item-name");
+      const iconText = it.is_dir ? "📁 " : "📄 ";
+      if (it.fixed_name) {
+        nameWrap.append(
+          document.createTextNode(`${iconText}${it.name} → `),
+          createEl("span", "tc-item-fix", it.fixed_name)
+        );
+        nameWrap.title = `원래 이름: ${it.name}\n도착 보정 이름: ${it.fixed_name} (${it.fix_reason || ""})`;
+      } else {
+        nameWrap.textContent = `${iconText}${it.name}`;
+        nameWrap.title = it.name;
+      }
+
+      let metaText = "";
+      if (it.is_dir) {
+        metaText =
+          it.dir_file_count !== null && it.dir_file_count !== undefined
+            ? `폴더 · 파일 ${it.dir_file_count}개 (${formatBytes(it.dir_total_bytes || 0)})`
+            : "폴더 · 용량 전송 시 계산";
+      } else {
+        metaText = formatBytes(it.size);
+      }
+      line.append(nameWrap, createEl("span", "tc-item-meta", metaText));
+      pFrag.appendChild(line);
+    });
+    if (listSource.length > 6) {
+      pFrag.appendChild(createEl("div", "tc-item-meta", `… 외 ${listSource.length - 6}개 항목`));
+    }
+    previewEl.replaceChildren(pFrag);
 
     moveWarnEl.classList.toggle("hidden", !moveMode);
     evictNoticeEl.classList.toggle("hidden", !(preflight && preflight.third_party_evict_notice));
+    icloudNoticeEl.classList.toggle("hidden", !(preflight && preflight.icloud_bridge_notice));
 
+    const conflictDetails = (preflight && preflight.conflict_details) || [];
     const conflicts = (preflight && preflight.conflicts) || [];
+    const hasDirConflict = conflictDetails.some((c) => c.is_dir || c.existing_is_dir);
     const skipRadio = backdrop.querySelector('input[name="tc-policy"][value="skip"]');
     if (skipRadio) skipRadio.checked = true;
 
@@ -1121,8 +1413,31 @@ function showTransferConfirmModal({ src, dst, items, dstDir, moveMode, preflight
       conflictBoxEl.classList.remove("hidden");
       conflictTitleEl.textContent = `⚠️ 도착지에 같은 이름의 항목 ${conflicts.length}개가 이미 있습니다`;
       const frag = document.createDocumentFragment();
-      conflicts.forEach((name) => frag.appendChild(createEl("div", "", `• ${name}`)));
+      if (conflictDetails.length > 0) {
+        conflictDetails.forEach((c) => {
+          const detailNote = c.is_dir && c.existing_is_dir
+            ? c.overlapping_files > 0
+              ? ` (폴더 · 내부 겹치는 파일 ${c.overlapping_files}개)`
+              : " (동일 이름 폴더 존재)"
+            : c.is_dir
+              ? " (폴더)"
+              : "";
+          frag.appendChild(createEl("div", "", `• ${c.name}${detailNote}`));
+        });
+      } else {
+        conflicts.forEach((name) => frag.appendChild(createEl("div", "", `• ${name}`)));
+      }
       conflictListEl.replaceChildren(frag);
+
+      if (hasDirConflict) {
+        if (skipLbl) skipLbl.replaceChildren(createEl("strong", "", "건너뛰기"), document.createTextNode(" (기본 · 폴더 내 겹치는 기존 파일은 건너뛰고 새 파일만 추가)"));
+        if (renameLbl) renameLbl.replaceChildren(createEl("strong", "", "이름 바꿔 저장"), document.createTextNode(" (예: 폴더 (1)로 별도 저장해 기존 폴더와 분리)"));
+        if (overLbl) overLbl.replaceChildren(createEl("strong", "", "덮어쓰기"), document.createTextNode(" (기존 폴더 안 겹치는 파일만 대체 · 기존 고유 파일은 유지)"));
+      } else {
+        if (skipLbl) skipLbl.replaceChildren(createEl("strong", "", "건너뛰기"), document.createTextNode(" (기본 · 기존 파일 유지)"));
+        if (renameLbl) renameLbl.replaceChildren(createEl("strong", "", "이름 바꿔 저장"), document.createTextNode(" (예: 파일 (1).txt)"));
+        if (overLbl) overLbl.replaceChildren(createEl("strong", "", "덮어쓰기"), document.createTextNode(" (기존 도착지 파일 대체)"));
+      }
     } else {
       conflictBoxEl.classList.add("hidden");
       conflictListEl.replaceChildren();
@@ -1163,7 +1478,18 @@ async function startTransfer(srcPane, dstPane, moveMode) {
   if (!srcPane.currentEndpoint || !dstPane.currentEndpoint) return;
 
   const fixKorean = document.getElementById("chk-fix-korean").checked;
-  let preflight = { conflicts: [], third_party_evict_notice: false, total_items: items.length, has_dirs: false };
+  let preflight = {
+    conflicts: [],
+    conflict_details: [],
+    item_previews: [],
+    third_party_evict_notice: false,
+    icloud_bridge_notice: false,
+    total_items: items.length,
+    total_files_estimate: items.length,
+    total_bytes_estimate: 0,
+    has_dirs: false,
+    dir_scan_complete: true,
+  };
   isPreflighting = true;
   try {
     preflight = await invoke("check_transfer_conflicts", {
@@ -1182,6 +1508,7 @@ async function startTransfer(srcPane, dstPane, moveMode) {
 
   const { confirmed, conflictPolicy } = await showTransferConfirmModal({
     src: srcPane.currentEndpoint,
+    srcDir: srcPane.currentPath,
     dst: dstPane.currentEndpoint,
     items,
     dstDir: dstPane.currentPath,
@@ -1200,9 +1527,10 @@ async function startTransfer(srcPane, dstPane, moveMode) {
     auto_tune: true,
   };
 
-  // 새 전송 시작 시 이전 리포트 버튼을 숨겨 현재 작업 결과로 오해하지 않게 함
+  // UI-7: 새 전송 시작 시 이전 리포트/단계/진행 상태 초기화
   lastTransferReport = null;
   document.getElementById("btn-open-report").classList.add("hidden");
+  statusText.classList.remove("warn", "ok");
 
   setTransferBusy(true);
   const initialSkipped = [];
@@ -1579,20 +1907,41 @@ function bindEvents() {
   });
   document.getElementById("btn-clear-log").addEventListener("click", () => (logConsole.innerHTML = ""));
 
-  // 추가 옵션 팝오버 토글 및 외부 클릭 시 닫기
+  // UI-1: 추가 옵션 팝오버(body 최상위 고정 레이어) 위치 계산 및 열기/닫기
   const moreBtn = document.getElementById("btn-more-options");
   const morePop = document.getElementById("more-options-popover");
-  moreBtn.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    const isHidden = morePop.classList.toggle("hidden");
-    moreBtn.setAttribute("aria-expanded", String(!isHidden));
-  });
-  morePop.addEventListener("click", (ev) => ev.stopPropagation());
-  document.addEventListener("click", () => {
+  const closeMorePopover = () => {
     if (!morePop.classList.contains("hidden")) {
       morePop.classList.add("hidden");
       moreBtn.setAttribute("aria-expanded", "false");
     }
+  };
+  const positionMorePopover = () => {
+    const rect = moreBtn.getBoundingClientRect();
+    const popWidth = morePop.offsetWidth || 295;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - popWidth - 14));
+    const top = Math.min(rect.bottom + 8, window.innerHeight - 160);
+    morePop.style.left = `${Math.round(left)}px`;
+    morePop.style.top = `${Math.round(top)}px`;
+  };
+  moreBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const willOpen = morePop.classList.contains("hidden");
+    if (willOpen) {
+      morePop.classList.remove("hidden");
+      positionMorePopover();
+      moreBtn.setAttribute("aria-expanded", "true");
+    } else {
+      closeMorePopover();
+    }
+  });
+  morePop.addEventListener("click", (ev) => ev.stopPropagation());
+  document.addEventListener("click", closeMorePopover);
+  window.addEventListener("resize", () => {
+    if (!morePop.classList.contains("hidden")) positionMorePopover();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeMorePopover();
   });
 
   document.getElementById("chk-show-hidden").addEventListener("change", () => {
@@ -1600,16 +1949,20 @@ function bindEvents() {
     rightPane.refreshQuiet();
   });
 
-  // 항목 6: 창이 다시 앞으로 올 때 현재 폴더 조용히 새로고침 (마법사 OAuth 재기동 중에는 경쟁 방지)
+  // UI-9 #8 & OT-3: 창이 다시 앞으로 오거나 활성화될 때 외부 폴더 변경사항을 양쪽 패널에 조용히 반영
   let focusRefreshTimer = null;
-  window.addEventListener("focus", () => {
+  const triggerExternalRefresh = () => {
     if (!wizardBackdrop.classList.contains("hidden")) return;
     if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
     focusRefreshTimer = setTimeout(() => {
       focusRefreshTimer = null;
       leftPane.refreshQuiet();
       rightPane.refreshQuiet();
-    }, 350);
+    }, 300);
+  };
+  window.addEventListener("focus", triggerExternalRefresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") triggerExternalRefresh();
   });
   document.getElementById("btn-open-report").addEventListener("click", openReportModal);
   document.getElementById("report-close-x").addEventListener("click", closeReportModal);
@@ -1720,8 +2073,55 @@ async function setupListeners() {
     if (ev.payload) renderAdaptiveGuardPlan(ev.payload);
   });
 
+  await listen("delayed-sync-resolved", (ev) => {
+    // BE-1: 지연되었던 Mode B 복사의 클라우드 반영이 뒤늦게 완료되면 목록·리포트·상태를 즉시 갱신
+    const { dst_fs, dst_dir, dst_rel, evicted } = ev.payload || {};
+    [leftPane, rightPane].forEach((pane) => {
+      if (
+        pane.currentEndpoint &&
+        pane.currentEndpoint.fs === dst_fs &&
+        pane.currentPath === (dst_dir || "")
+      ) {
+        pane.scheduleQuietRefresh(200);
+      }
+    });
+    if (lastTransferReport && Array.isArray(lastTransferReport.items)) {
+      let changed = false;
+      for (const it of lastTransferReport.items) {
+        if (it.dst_rel === dst_rel && it.cloud_sync_state === "delayed") {
+          it.cloud_sync_state = "confirmed";
+          it.method = "클라우드 반영 확인 (해시 검증 없음)";
+          it.kept_local_after_evict = !evicted;
+          it.note = evicted
+            ? "백그라운드 후속 확인 완료 및 로컬 캐시 비우기 완료"
+            : "백그라운드 후속 확인 완료 · 로컬 사본 유지";
+          lastTransferReport.cloud_delayed_count = Math.max(0, lastTransferReport.cloud_delayed_count - 1);
+          lastTransferReport.cloud_confirmed_count += 1;
+          lastTransferReport.completed_count += 1;
+          if (evicted && lastTransferReport.evict_kept_local_count > 0) {
+            lastTransferReport.evict_kept_local_count -= 1;
+          }
+          changed = true;
+        }
+      }
+      if (changed) {
+        updateReportTrigger(lastTransferReport);
+        if (!document.getElementById("report-backdrop").classList.contains("hidden")) {
+          renderReportModal(lastTransferReport);
+        }
+        if (!isTransferring && lastTransferReport.cloud_delayed_count === 0) {
+          statusText.classList.remove("warn");
+          statusText.classList.add("ok");
+          statusText.textContent = "완료 · 모든 클라우드 반영 확인됨";
+          updateStageStepper("done", ["verify", "commit"]);
+        }
+        showToast(`클라우드 반영 확인 완료: ${dst_rel}`, "ok");
+      }
+    }
+  });
+
   await listen("transfer-finished", async (ev) => {
-    const { ok, cancelled, move_mode, message, report, dst_endpoint, created_dst_paths } = ev.payload;
+    const { ok, cancelled, move_mode, result_status, message, report, dst_endpoint, created_dst_paths } = ev.payload;
     setTransferBusy(false);
     // 취소/오류/완료 로그는 여기서 정확히 1회만 기록 (중복 방지)
     if (cancelled) {
@@ -1732,10 +2132,26 @@ async function setupListeners() {
       appendLogLine(logConsole, message);
     }
 
-    if (ok) {
+    statusText.classList.remove("warn", "ok");
+    const statusKind = result_status || (ok ? "ok" : cancelled ? "cancelled" : "failed");
+    if (statusKind === "skipped_only") {
+      progressFill.style.width = "0%";
+      statusText.classList.add("warn");
+      statusText.textContent = `0개 전송 · ${report ? report.skipped_count : 0}개 건너뜀`;
+    } else if (statusKind === "delayed") {
       progressFill.style.width = "100%";
+      statusText.classList.add("warn");
+      statusText.textContent = `완료 · 클라우드 반영 확인 지연 ${report ? report.cloud_delayed_count : 1}건`;
+    } else if (statusKind === "protected") {
+      progressFill.style.width = "100%";
+      statusText.classList.add("warn");
+      statusText.textContent = `완료 · 원본 안전 보존 ${report ? report.protected_count : 1}건`;
+    } else if (ok) {
+      progressFill.style.width = "100%";
+      statusText.classList.add("ok");
       statusText.textContent = "완료";
     } else {
+      statusText.classList.add("warn");
       statusText.textContent = cancelled ? "중단됨" : "오류로 중단됨";
     }
 
@@ -1751,11 +2167,11 @@ async function setupListeners() {
       }
     }
 
-    const toastKind = ok && !(report && (report.protected_count > 0 || report.cloud_delayed_count > 0)) ? "ok" : "warn";
+    const toastKind = statusKind === "ok" ? "ok" : "warn";
     showToast(message, toastKind);
     await Promise.all([leftPane.refreshQuiet(), rightPane.refreshQuiet()]);
 
-    // 취소 시점에 도착지에 새로 쓰인 잔여 파일 정리 여부 확인 (이동 원본은 절대 건드리지 않음)
+    // UI-6 & BE-5: 취소 시점에 도착지에 새로 쓰인 잔여 파일 정리 여부 확인 (위험 버튼·명확한 문구 + 재확인 결과 표시)
     if (cancelled && dst_endpoint && Array.isArray(created_dst_paths) && created_dst_paths.length > 0) {
       const names = created_dst_paths.slice(0, 5).map((c) => `• ${c.rel_path}`).join("\n");
       const more = created_dst_paths.length > 5 ? `\n… 외 ${created_dst_paths.length - 5}개` : "";
@@ -1764,16 +2180,31 @@ async function setupListeners() {
         : "취소 전 도착지에 이미 복사된 아래 파일을 지울까요?";
       const shouldClean = await showConfirm(
         "도착지 잔여 파일 정리",
-        `${note}\n\n${names}${more}`
+        `${note}\n\n${names}${more}`,
+        {
+          confirmText: "도착 파일 삭제",
+          cancelText: "남겨 두기",
+          danger: true,
+        }
       );
       if (shouldClean) {
         try {
-          const removed = await invoke("cleanup_cancelled_dst_files", {
+          const res = await invoke("cleanup_cancelled_dst_files", {
             dst: dst_endpoint,
             relPaths: created_dst_paths.map((c) => c.rel_path),
           });
-          appendLogLine(logConsole, `🧹 취소된 도착지 잔여 파일 ${removed}개를 정리했습니다.`);
-          showToast(`도착지 잔여 파일 ${removed}개를 정리했습니다.`, "ok");
+          const deletedCnt = typeof res === "number" ? res : res.deleted || 0;
+          const remaining = Array.isArray(res?.remaining) ? res.remaining : [];
+          if (remaining.length > 0) {
+            appendLogLine(
+              logConsole,
+              `⚠️ 도착지 잔여 파일 ${deletedCnt}개 삭제됨, ${remaining.length}개는 동기화 지연으로 남아 있습니다: ${remaining.join(", ")}`
+            );
+            showToast(`잔여 파일 ${remaining.length}개가 아직 남아 있습니다. 잠시 후 다시 확인해 주세요.`, "warn");
+          } else {
+            appendLogLine(logConsole, `🧹 취소된 도착지 잔여 파일 ${deletedCnt}개를 완전히 정리했습니다.`);
+            showToast(`도착지 잔여 파일 ${deletedCnt}개를 정리했습니다.`, "ok");
+          }
           await Promise.all([leftPane.refreshQuiet(), rightPane.refreshQuiet()]);
         } catch (e) {
           appendLogLine(logConsole, `⚠️ 도착지 잔여 파일 정리 실패: ${e}`);

@@ -480,11 +480,42 @@ async fn start_transfer(
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ConflictDetail {
+    name: String,
+    is_dir: bool,
+    existing_is_dir: bool,
+    overlapping_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PreflightItemPreview {
+    name: String,
+    fixed_name: Option<String>,
+    fix_reason: Option<String>,
+    is_dir: bool,
+    size: u64,
+    dir_file_count: Option<usize>,
+    dir_total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct TransferPreflightResult {
     conflicts: Vec<String>,
+    conflict_details: Vec<ConflictDetail>,
+    item_previews: Vec<PreflightItemPreview>,
     third_party_evict_notice: bool,
+    icloud_bridge_notice: bool,
     total_items: usize,
+    total_files_estimate: usize,
+    total_bytes_estimate: u64,
     has_dirs: bool,
+    dir_scan_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CancelCleanupResult {
+    deleted: usize,
+    remaining: Vec<String>,
 }
 
 #[tauri::command]
@@ -506,43 +537,184 @@ async fn check_transfer_conflicts(
         .list_dir(&eff_dst_fs, &eff_dst_dir, false)
         .await
         .unwrap_or_default();
-    let existing_names: HashSet<String> = existing_entries
-        .iter()
-        .filter_map(|e| e.get("Name").and_then(|v| v.as_str()))
-        .map(|s| filename_fix::fix_segment(s).fixed)
-        .collect();
-    let existing_raw: HashSet<String> = existing_entries
-        .iter()
-        .filter_map(|e| e.get("Name").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
+
+    // 도착 폴더 내 기존 항목 이름 → (원래 이름, is_dir) 매핑
+    let mut existing_by_fixed: HashMap<String, (String, bool)> = HashMap::new();
+    let mut existing_by_raw: HashMap<String, bool> = HashMap::new();
+    for e in &existing_entries {
+        if let Some(name) = e.get("Name").and_then(|v| v.as_str()) {
+            let is_dir = e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
+            existing_by_raw.insert(name.to_string(), is_dir);
+            let fixed = filename_fix::fix_segment(name).fixed;
+            existing_by_fixed.insert(fixed, (name.to_string(), is_dir));
+        }
+    }
 
     let mut conflicts = Vec::new();
+    let mut conflict_details = Vec::new();
+    let mut item_previews = Vec::new();
     let mut has_dirs = false;
+    let mut dir_scan_complete = true;
+    let mut scanned_dirs = 0_usize;
+    let mut total_files_estimate = 0_usize;
+    let mut total_bytes_estimate = 0_u64;
+
     for item in &items {
+        let fix = if fix_korean_filenames {
+            filename_fix::fix_segment(&item.name)
+        } else {
+            filename_fix::NameFixResult {
+                fixed: item.name.clone(),
+                changed: false,
+                reasons: Vec::new(),
+            }
+        };
+        let target_name = fix.fixed.clone();
+        let target_fixed_key = filename_fix::fix_segment(&target_name).fixed;
+
+        let matched_existing = existing_by_raw
+            .get(&target_name)
+            .map(|&is_d| (target_name.clone(), is_d))
+            .or_else(|| existing_by_fixed.get(&target_fixed_key).cloned());
+
+        let mut dir_file_count: Option<usize> = None;
+        let mut dir_total_bytes: Option<u64> = None;
+        let mut src_sub_fixed_files: HashSet<String> = HashSet::new();
+
         if item.is_dir {
             has_dirs = true;
-        }
-        let target_name = if fix_korean_filenames {
-            filename_fix::fix_segment(&item.name).fixed
+            if scanned_dirs < 5 {
+                scanned_dirs += 1;
+                if let Ok(clean_rel) = security::validate_rel_path(&item.rel_path, false) {
+                    let (eff_src_fs, eff_src_rel) = security::resolve_bridge_rclone_target(
+                        &src.fs,
+                        src.is_local_bridge,
+                        &clean_rel,
+                    );
+                    if let Ok(src_entries) =
+                        state.rclone.list_dir(&eff_src_fs, &eff_src_rel, true).await
+                    {
+                        let mut f_cnt = 0_usize;
+                        let mut f_bytes = 0_u64;
+                        let base = eff_src_rel.as_str();
+                        for e in &src_entries {
+                            if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                continue;
+                            }
+                            f_cnt += 1;
+                            let sz = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+                            f_bytes = f_bytes.saturating_add(sz);
+                            if let Some(p) = e.get("Path").and_then(|v| v.as_str()) {
+                                let trimmed = p.trim_matches('/');
+                                let sub = if !base.is_empty() {
+                                    trimmed.strip_prefix(&format!("{base}/")).unwrap_or(trimmed)
+                                } else {
+                                    trimmed
+                                };
+                                let key = if fix_korean_filenames {
+                                    filename_fix::fix_rel_path(sub).fixed
+                                } else {
+                                    sub.to_string()
+                                };
+                                src_sub_fixed_files.insert(key);
+                            }
+                        }
+                        dir_file_count = Some(f_cnt);
+                        dir_total_bytes = Some(f_bytes);
+                        total_files_estimate += f_cnt;
+                        total_bytes_estimate = total_bytes_estimate.saturating_add(f_bytes);
+                    } else {
+                        dir_scan_complete = false;
+                    }
+                }
+            } else {
+                dir_scan_complete = false;
+            }
         } else {
-            item.name.clone()
-        };
-        if existing_raw.contains(&target_name)
-            || existing_names.contains(&filename_fix::fix_segment(&target_name).fixed)
-        {
-            conflicts.push(target_name);
+            total_files_estimate += 1;
+            total_bytes_estimate = total_bytes_estimate.saturating_add(item.size);
         }
+
+        if let Some((existing_name, existing_is_dir)) = matched_existing {
+            let mut overlapping_files = 0_usize;
+            // BE-3: 출발지·도착지 모두 폴더일 때 내부 겹치는 파일 수를 계산
+            if item.is_dir && existing_is_dir && !src_sub_fixed_files.is_empty() {
+                let dst_sub_rel = if clean_dst_dir.is_empty() {
+                    existing_name.clone()
+                } else {
+                    format!("{clean_dst_dir}/{existing_name}")
+                };
+                let (d_fs, d_dir) = security::resolve_bridge_rclone_target(
+                    &dst.fs,
+                    dst.is_local_bridge,
+                    &dst_sub_rel,
+                );
+                if let Ok(dst_entries) = state.rclone.list_dir(&d_fs, &d_dir, true).await {
+                    let d_base = d_dir.as_str();
+                    for e in &dst_entries {
+                        if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
+                        if let Some(p) = e.get("Path").and_then(|v| v.as_str()) {
+                            let trimmed = p.trim_matches('/');
+                            let sub = if !d_base.is_empty() {
+                                trimmed.strip_prefix(&format!("{d_base}/")).unwrap_or(trimmed)
+                            } else {
+                                trimmed
+                            };
+                            let key = if fix_korean_filenames {
+                                filename_fix::fix_rel_path(sub).fixed
+                            } else {
+                                sub.to_string()
+                            };
+                            if src_sub_fixed_files.contains(&key) {
+                                overlapping_files += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            conflicts.push(target_name.clone());
+            conflict_details.push(ConflictDetail {
+                name: target_name,
+                is_dir: item.is_dir,
+                existing_is_dir,
+                overlapping_files,
+            });
+        }
+
+        item_previews.push(PreflightItemPreview {
+            name: item.name.clone(),
+            fixed_name: if fix.changed { Some(fix.fixed) } else { None },
+            fix_reason: if fix.changed {
+                Some(fix.reasons.join(", "))
+            } else {
+                None
+            },
+            is_dir: item.is_dir,
+            size: item.size,
+            dir_file_count,
+            dir_total_bytes,
+        });
     }
 
     let third_party_evict_notice = (src.is_local_bridge
         && (src.provider == "onedrive" || src.provider == "gdrive"))
         || (dst.is_local_bridge && (dst.provider == "onedrive" || dst.provider == "gdrive"));
+    let icloud_bridge_notice = (src.is_local_bridge && src.provider == "icloud")
+        || (dst.is_local_bridge && dst.provider == "icloud");
 
     Ok(TransferPreflightResult {
         conflicts,
+        conflict_details,
+        item_previews,
         third_party_evict_notice,
+        icloud_bridge_notice,
         total_items: items.len(),
+        total_files_estimate,
+        total_bytes_estimate,
         has_dirs,
+        dir_scan_complete,
     })
 }
 
@@ -551,17 +723,19 @@ async fn cleanup_cancelled_dst_files(
     dst: CloudEndpoint,
     rel_paths: Vec<String>,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> Result<CancelCleanupResult, String> {
     validate_ipc_endpoints(&state.rclone, &[(&dst, true)]).await?;
 
     let mut deleted = 0_usize;
+    let mut clean_paths: Vec<String> = Vec::new();
     let mut parent_dirs: HashSet<String> = HashSet::new();
     for raw in &rel_paths {
         let clean = security::validate_rel_path(raw, false)?;
-        // 중첩 폴더(예: tag/nested/file.txt) 취소 시 모든 상위 빈 폴더 후보(tag/nested, tag)를 함께 수집
         let mut cursor = clean.as_str();
         while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if !parent.is_empty() && !(dst.is_local_bridge && (parent == "Desktop" || parent == "Documents")) {
+            if !parent.is_empty()
+                && !(dst.is_local_bridge && (parent == "Desktop" || parent == "Documents"))
+            {
                 parent_dirs.insert(parent.to_string());
             }
             cursor = parent;
@@ -572,18 +746,59 @@ async fn cleanup_cancelled_dst_files(
         if state.rclone.delete_file(&eff_fs, &eff_rel).await.is_ok() {
             deleted += 1;
         }
+        clean_paths.push(clean);
     }
-    // 새로 생긴 빈 상위 폴더만 깊은 경로 순으로 정리 (기존 파일이 있는 폴더는 rmdirs가 건드리지 않음)
+
     let mut dirs_sorted: Vec<String> = parent_dirs.into_iter().collect();
     dirs_sorted.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    for d in dirs_sorted {
+    for d in &dirs_sorted {
         let (eff_fs, eff_dir) =
-            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &d);
+            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, d);
         if !eff_dir.is_empty() {
             let _ = state.rclone.rmdirs(&eff_fs, &eff_dir, false).await;
         }
     }
-    Ok(deleted)
+
+    // BE-5: File Provider 동기화 지연으로 잔여 파일이 잠시 남아 있을 수 있으므로 재조회 후 1회 재시도
+    let mut remaining: Vec<String> = Vec::new();
+    for clean in &clean_paths {
+        let (eff_fs, eff_rel) =
+            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, clean);
+        let still_exists = state
+            .rclone
+            .stat_any(&eff_fs, &eff_rel)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if still_exists {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = state.rclone.delete_file(&eff_fs, &eff_rel).await;
+            let exists_after_retry = state
+                .rclone
+                .stat_any(&eff_fs, &eff_rel)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if exists_after_retry {
+                remaining.push(clean.clone());
+            } else {
+                deleted += 1;
+            }
+        }
+    }
+    if remaining.is_empty() {
+        for d in &dirs_sorted {
+            let (eff_fs, eff_dir) =
+                security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, d);
+            if !eff_dir.is_empty() {
+                let _ = state.rclone.rmdirs(&eff_fs, &eff_dir, false).await;
+            }
+        }
+    }
+
+    Ok(CancelCleanupResult { deleted, remaining })
 }
 
 #[tauri::command]

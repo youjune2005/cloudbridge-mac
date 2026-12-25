@@ -48,6 +48,10 @@ input, textarea, .log-console, .wiz-log, code {
   -webkit-user-select: text;
 }
 
+.hidden {
+  display: none !important;
+}
+
 html, body {
   width: 100%;
   height: 100%;
@@ -201,6 +205,30 @@ html, body {
   background-color: var(--sky-100);
 }
 
+.mode-active-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(219, 234, 254, 0.85);
+  color: #1e40af;
+  white-space: nowrap;
+}
+
+.mode-active-tag.bridge {
+  background: rgba(224, 242, 254, 0.92);
+  color: #0369a1;
+}
+
+.mode-active-tag.none {
+  background: #fff1f2;
+  color: #be123c;
+}
+
+.mode-active-tag:empty {
+  display: none;
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -291,6 +319,18 @@ html, body {
   background: #ffe4e6;
 }
 
+.btn-danger-solid {
+  background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(225, 29, 72, 0.28);
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: linear-gradient(135deg, #e11d48 0%, #be123c 100%);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(225, 29, 72, 0.36);
+}
+
 .btn-chip {
   padding: 5px 11px;
   font-size: 11.5px;
@@ -373,18 +413,18 @@ html, body {
 }
 
 .options-popover {
-  position: absolute;
-  top: calc(100% + 8px);
+  position: fixed;
+  top: 0;
   left: 0;
-  z-index: 60;
-  min-width: 285px;
-  padding: 12px 14px;
+  z-index: 95;
+  min-width: 295px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  background: rgba(250, 253, 255, 0.98);
-  border: 1px solid rgba(147, 197, 253, 0.72);
-  box-shadow: 0 16px 36px rgba(29, 78, 216, 0.16);
+  gap: 11px;
+  background: rgba(252, 254, 255, 0.98);
+  border: 1px solid rgba(96, 165, 250, 0.72);
+  box-shadow: 0 18px 42px rgba(21, 49, 82, 0.22);
 }
 
 .options-popover.hidden {
@@ -582,15 +622,22 @@ html, body {
   flex-shrink: 0;
 }
 
-.pane-subbar {
+.pane-path-bar {
+  display: flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: 10px;
+  background: rgba(240, 249, 255, 0.82);
+  border: 1px solid rgba(186, 230, 253, 0.65);
+  min-width: 0;
+}
+
+.pane-action-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 8px;
-  border-radius: 11px;
-  background: rgba(240, 249, 255, 0.78);
-  border: 1px solid rgba(186, 230, 253, 0.65);
+  padding: 0 2px;
 }
 
 .breadcrumbs {
@@ -601,14 +648,20 @@ html, body {
   white-space: nowrap;
   flex: 1;
   min-width: 0;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 
 .breadcrumbs::-webkit-scrollbar {
-  display: none;
+  height: 4px;
+}
+
+.breadcrumbs::-webkit-scrollbar-thumb {
+  background: rgba(147, 197, 253, 0.65);
+  border-radius: 99px;
 }
 
 .crumb {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--text-sub);
@@ -627,20 +680,31 @@ html, body {
 
 .crumb.current {
   color: var(--blue-700);
-  background: rgba(219, 234, 254, 0.65);
+  background: rgba(219, 234, 254, 0.72);
+}
+
+.crumb-ellipsis {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  cursor: help;
 }
 
 .crumb-sep {
+  flex-shrink: 0;
   color: var(--text-muted);
   font-size: 11px;
 }
 
 .filter-input {
-  width: 118px;
-  border: 1px solid rgba(147, 197, 253, 0.45);
-  background: rgba(255, 255, 255, 0.85);
+  width: 155px;
+  max-width: 55%;
+  border: 1px solid rgba(147, 197, 253, 0.55);
+  background: rgba(255, 255, 255, 0.9);
   border-radius: var(--radius-pill);
-  padding: 3px 9px;
+  padding: 3px 10px;
   font-size: 11.5px;
   color: var(--text-main);
   outline: none;
@@ -648,7 +712,7 @@ html, body {
 }
 
 .filter-input:focus {
-  width: 152px;
+  width: 195px;
   border-color: var(--blue-500);
 }
 
@@ -716,7 +780,7 @@ html, body {
 
 .file-list-head {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 72px 110px;
+  grid-template-columns: 28px minmax(0, 1fr) 72px 124px;
   align-items: center;
   gap: 8px;
   padding: 7px 10px;
@@ -759,7 +823,7 @@ html, body {
 
 .file-row {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 72px 110px;
+  grid-template-columns: 28px minmax(0, 1fr) 72px 124px;
   align-items: center;
   gap: 8px;
   padding: 6px 6px;
@@ -832,6 +896,29 @@ html, body {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.entry-name-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.entry-name-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.entry-orig-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dir-open-btn {
@@ -918,10 +1005,7 @@ html, body {
 }
 
 .fix-tag {
-  flex-shrink: 1;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
   font-size: 10px;
   font-weight: 700;
   padding: 1px 7px;
@@ -1123,11 +1207,16 @@ html, body {
 }
 
 .stage-chip.skipped {
-  background: rgba(241, 245, 249, 0.7);
-  color: #94a3b8;
-  border: 1px dashed rgba(148, 163, 184, 0.55);
-  text-decoration: line-through;
-  opacity: 0.72;
+  background: rgba(241, 245, 249, 0.8);
+  color: #64748b;
+  border: 1px dashed rgba(148, 163, 184, 0.65);
+  opacity: 0.78;
+}
+
+.stage-chip.delayed {
+  background: #fef3c7;
+  color: #9a3412;
+  border-color: rgba(245, 158, 11, 0.55);
 }
 
 .stage-chip.cancelled {
@@ -1206,6 +1295,14 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.status-text.warn {
+  color: #9a3412;
+}
+
+.status-text.ok {
+  color: #15803d;
 }
 
 .log-console {
@@ -1687,11 +1784,13 @@ html, body {
 
 /* 전송 시작 전 확인 & 충돌 모달 */
 .tc-modal {
-  width: min(520px, 94vw);
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
   background: rgba(250, 253, 255, 0.97);
   border: 1px solid rgba(147, 197, 253, 0.72);
   box-shadow: 0 22px 54px rgba(29, 78, 216, 0.18);
@@ -1717,20 +1816,85 @@ html, body {
 }
 
 .tc-route {
-  font-size: 12.5px;
-  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
   color: var(--text-main);
   background: rgba(240, 249, 255, 0.9);
   border: 1px solid rgba(186, 230, 253, 0.75);
   border-radius: 10px;
   padding: 8px 11px;
+}
+
+.tc-route-row {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.tc-route-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--blue-700);
+  background: rgba(219, 234, 254, 0.85);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+.tc-route-path {
+  font-weight: 600;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
-.tc-items-preview {
+.tc-summary-line {
   font-size: 12px;
+  font-weight: 600;
+  color: #102a49;
+}
+
+.tc-items-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(186, 230, 253, 0.65);
+  font-size: 11.5px;
   color: var(--text-sub);
-  line-height: 1.5;
+  line-height: 1.45;
+}
+
+.tc-item-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.tc-item-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-main);
+  font-weight: 500;
+}
+
+.tc-item-fix {
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.tc-item-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .tc-warn-box {
@@ -1842,7 +2006,7 @@ html, body {
 
 /* 확인 모달 */
 .confirm-modal {
-  width: min(410px, 90vw);
+  width: min(460px, 92vw);
   padding: 20px 22px;
   background: rgba(255, 255, 255, 0.96);
   display: flex;
@@ -1860,6 +2024,8 @@ html, body {
   line-height: 1.55;
   color: var(--text-sub);
   white-space: pre-line;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .confirm-actions {
@@ -1869,14 +2035,15 @@ html, body {
   margin-top: 4px;
 }
 
-/* 토스트 */
+/* 토스트 (UI-5: 우측 상단 안전 배지를 가리지 않도록 우측 하단에 배치) */
 .toast-stack {
   position: fixed;
-  top: 58px;
+  bottom: 18px;
   right: 18px;
-  z-index: 80;
+  z-index: 98;
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
   pointer-events: none;
 }

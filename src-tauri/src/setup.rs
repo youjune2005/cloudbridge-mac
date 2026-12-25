@@ -595,8 +595,8 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                     &local_file.to_string_lossy(),
                     Some(dummy_content.len() as i64),
                     &ctrl.cancelled,
-                    8.0,
                     12.0,
+                    25.0,
                     |_| {},
                     |_, _| {},
                 )
@@ -606,8 +606,8 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                         emit_wizard_log(
                             &app,
                             format!(
-                                "  ✅ {label} — 쓰기·목록·업로드 확인·삭제 정상 [{}]",
-                                info.diag_summary()
+                                "  ✅ {label} — 쓰기·목록·업로드 확인·삭제 정상 ({})",
+                                info.user_summary()
                             ),
                         );
                         ok_count += 1;
@@ -616,8 +616,8 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                         emit_wizard_log(
                             &app,
                             format!(
-                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 확인 지연 [{}]",
-                                info.diag_summary()
+                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 확인 지연 ({})",
+                                info.user_summary()
                             ),
                         );
                         delayed_count += 1;
@@ -626,8 +626,8 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                         emit_wizard_log(
                             &app,
                             format!(
-                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 자동확인 미지원 [{}]",
-                                info.diag_summary()
+                                "  ⚠️ {label} — 목록·쓰기 성공, 업로드 자동확인 미지원 ({})",
+                                info.user_summary()
                             ),
                         );
                         delayed_count += 1;

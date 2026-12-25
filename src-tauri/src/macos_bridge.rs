@@ -55,6 +55,21 @@ pub struct UploadStateInfo {
     pub is_uploading: Option<bool>,
 }
 
+pub fn format_bytes_human(bytes: u64) -> String {
+    let mut val = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if val < 1024.0 || unit == "TB" {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{val:.1} {unit}")
+            };
+        }
+        val /= 1024.0;
+    }
+    format!("{bytes} B")
+}
+
 impl UploadStateInfo {
     pub fn unsupported() -> Self {
         Self {
@@ -66,19 +81,26 @@ impl UploadStateInfo {
         }
     }
 
-    pub fn diag_summary(&self) -> String {
-        let up = match self.is_uploaded {
-            Some(v) => v.to_string(),
-            None => "nil".to_string(),
+    pub fn is_actively_uploading(&self) -> bool {
+        self.state == UploadState::Uploading || self.is_uploading == Some(true)
+    }
+
+    /// UI-9: 일반 사용자 로그에 내부 Rust/Swift 필드명 대신 자연스러운 한국어 상태 문구를 제공
+    pub fn user_summary(&self) -> String {
+        let size_part = if self.size >= 0 {
+            format!(" · 크기 {}", format_bytes_human(self.size as u64))
+        } else {
+            String::new()
         };
-        let ing = match self.is_uploading {
-            Some(v) => v.to_string(),
-            None => "nil".to_string(),
-        };
-        format!(
-            "state={:?}, exists={}, size={}B, isUploaded={}, isUploading={}",
-            self.state, self.exists, self.size, up, ing
-        )
+        if self.state == UploadState::Uploaded || self.is_uploaded == Some(true) {
+            format!("업로드 완료{size_part}")
+        } else if self.is_actively_uploading() {
+            format!("업로드 중{size_part}")
+        } else if self.state == UploadState::Pending {
+            format!("동기화 대기 중{size_part}")
+        } else {
+            "자동 확인 미지원".to_string()
+        }
     }
 }
 
@@ -247,9 +269,10 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
     }
 }
 
-/// Sync Gate 대기:
+/// Sync Gate 대기 (BE-1):
 /// - `isUploaded == true && size == expected_size` 이면 즉시 Uploaded 반환
-/// - 파일 크기가 안정적인 상태에서 `uploading`/`pending`이 `stall_secs` 이상 변화 없이 지속되면 Stalled 반환 (1시간 멈춤 방지)
+/// - `isUploading == true` (실제 업로드 진행 중)일 때는 파일 크기가 먼저 고정되더라도 성급히 stalled로 끊지 않고 `hard_timeout_secs`까지 대기
+/// - `Pending` 상태(업로드 플래그 꺼짐 + 미완료)가 `stall_secs` 이상 변화 없이 멈춰 있을 때만 Stalled 반환
 /// - 로그는 상태 변경 시 + 20초 간격으로만 남겨 과도한 반복 방지
 pub async fn wait_until_uploaded<F, P>(
     path: &str,
@@ -268,8 +291,8 @@ where
     let mut last_log_elapsed = -100.0_f64;
     let mut last_logged_state: Option<UploadState> = None;
     let mut unsupported_streak = 0_u32;
-    let mut stable_size: Option<i64> = None;
-    let mut stable_since = Instant::now();
+    let mut pending_stable_size: Option<i64> = None;
+    let mut pending_since = Instant::now();
 
     let file_name = std::path::Path::new(path)
         .file_name()
@@ -291,31 +314,38 @@ where
                     return SyncGateResult::Unsupported(info);
                 }
             }
-            UploadState::Uploading | UploadState::Pending => {
+            UploadState::Uploading => {
+                // BE-1: 실제 업로드 중(isUploading=true)에는 크기 안정만으로 중단하지 않고 hard_timeout까지 대기
                 unsupported_streak = 0;
-                if stable_size == Some(info.size) && info.exists {
-                    if stable_since.elapsed().as_secs_f64() >= stall_secs {
+                pending_stable_size = None;
+            }
+            UploadState::Pending => {
+                unsupported_streak = 0;
+                if info.is_actively_uploading() {
+                    pending_stable_size = None;
+                } else if pending_stable_size == Some(info.size) && info.exists {
+                    if pending_since.elapsed().as_secs_f64() >= stall_secs {
                         log_cb(format!(
-                            "  ⏳ 클라우드 반영 확인 지연(stalled, {}초 경과): {} [{}]",
+                            "  ⏳ 클라우드 반영 확인 지연({}초 경과): {} ({})",
                             elapsed as u64,
                             file_name,
-                            info.diag_summary()
+                            info.user_summary()
                         ));
                         return SyncGateResult::Stalled(info);
                     }
                 } else {
-                    stable_size = Some(info.size);
-                    stable_since = Instant::now();
+                    pending_stable_size = Some(info.size);
+                    pending_since = Instant::now();
                 }
             }
         }
 
         if elapsed > hard_timeout_secs {
             log_cb(format!(
-                "  ⚠️ 업로드 대기 시간 초과({}초): {} [{}]",
+                "  ⏳ 클라우드 반영 대기 시간 도달({}초): {} ({})",
                 elapsed as u64,
                 file_name,
-                info.diag_summary()
+                info.user_summary()
             ));
             return SyncGateResult::Timeout(info);
         }
@@ -326,7 +356,7 @@ where
                 "  ⏳ 클라우드 반영 확인 중... ({}, {}초 경과 · {})",
                 file_name,
                 elapsed as u64,
-                info.diag_summary()
+                info.user_summary()
             ));
             last_logged_state = Some(info.state);
             last_log_elapsed = elapsed;
