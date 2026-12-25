@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QHBoxLayout,
     QHeaderView,
@@ -34,6 +35,7 @@ from transfer_engine import (
     DiskGuardConfig,
     TransferEngine,
     TransferItem,
+    TransferReport,
 )
 
 REMOTE_MAP = {
@@ -53,10 +55,99 @@ def format_bytes(num: int) -> str:
     return f"{num:.1f} PB"
 
 
+class VerificationReportDialog(QDialog):
+    def __init__(self, report: TransferReport, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.report = report
+        self.setWindowTitle("무결성 검증 이동 리포트")
+        self.resize(860, 520)
+
+        layout = QVBoxLayout(self)
+
+        algo_txt = report.hash_algo.upper() if report.hash_algo else "크기·존재(실용형)"
+        if report.protected_count > 0:
+            banner = (
+                f"🛡️ <b>일부 원본 보호됨</b> — 총 {report.total_files}개 중 "
+                f"<b>{report.deleted_count}개</b> 검증·삭제 완료, "
+                f"<b style='color:#c2410c;'>{report.protected_count}개</b> 원본 안전 보존 "
+                f"(해시: {report.hash_verified_count} · 크기: {report.size_verified_count} · 알고리즘: {algo_txt})"
+            )
+        else:
+            banner = (
+                f"✅ <b>무결성 검증 통과</b> — 총 {report.total_files}개 ({format_bytes(report.total_bytes)}) "
+                f"· 검증 통과 <b>{report.verified_count}</b>개 "
+                f"(해시 {report.hash_verified_count} / 크기 {report.size_verified_count}) "
+                f"· 원본 삭제 <b>{report.deleted_count}</b>개 · 알고리즘: {algo_txt}"
+            )
+        summary_label = QLabel(banner)
+        summary_label.setWordWrap(True)
+        summary_label.setStyleSheet("padding: 8px; background: #eff8ff; border-radius: 6px;")
+        layout.addWidget(summary_label)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("필터:"))
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItem(f"전체 ({report.total_files})", "all")
+        self.filter_combo.addItem(f"검증 통과 ({report.verified_count})", "verified")
+        self.filter_combo.addItem(f"원본 보호 ({report.protected_count})", "protected")
+        self.filter_combo.currentIndexChanged.connect(self._populate)
+        filter_row.addWidget(self.filter_combo)
+        filter_row.addStretch()
+        layout.addLayout(filter_row)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["파일 (원본 → 도착)", "크기", "검증 방식", "해시", "원본 처리", "비고"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.tree, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_close = QPushButton("닫기")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        self._populate()
+
+    def _populate(self) -> None:
+        self.tree.clear()
+        mode = self.filter_combo.currentData()
+        action_labels = {
+            "deleted": "🗑️ 안전 삭제",
+            "protected": "🛡️ 원본 보호",
+            "kept": "📋 유지 (복사)",
+        }
+        for rec in self.report.items:
+            if mode == "verified" and not rec.verified:
+                continue
+            if mode == "protected" and rec.source_action != "protected":
+                continue
+            name_disp = rec.dst_rel if rec.src_rel == rec.dst_rel else f"{rec.src_rel} → {rec.dst_rel}"
+            hash_disp = (
+                f"{rec.hash_algo.upper()}:{rec.hash_short}…"
+                if (rec.hash_algo and rec.hash_short)
+                else "-"
+            )
+            row = QTreeWidgetItem(
+                self.tree,
+                [
+                    name_disp,
+                    format_bytes(rec.size),
+                    rec.method,
+                    hash_disp,
+                    action_labels.get(rec.source_action, rec.source_action),
+                    rec.note,
+                ],
+            )
+            row.setToolTip(0, name_disp)
+            row.setToolTip(5, rec.note)
+
+
 class TransferWorker(QThread):
     log_signal = Signal(str)
     progress_signal = Signal(int, int, str)
-    finished_signal = Signal(bool, str)
+    stage_signal = Signal(str, str)
+    finished_signal = Signal(bool, str, object)
 
     def __init__(
         self,
@@ -73,6 +164,7 @@ class TransferWorker(QThread):
             rclone=rclone,
             log_cb=self.log_signal.emit,
             progress_cb=self.progress_signal.emit,
+            stage_cb=self.stage_signal.emit,
         )
         self.args = (src, dst, items, dst_dir, move, guard)
 
@@ -81,12 +173,26 @@ class TransferWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.engine.run(*self.args)
-            self.finished_signal.emit(True, "전송이 성공적으로 완료되었습니다.")
+            report = self.engine.run(*self.args)
+            if report.verified_move_enabled:
+                if report.protected_count > 0:
+                    msg = (
+                        f"검증 이동 완료: {report.deleted_count}/{report.total_files}개 검증·삭제 완료, "
+                        f"{report.protected_count}개 원본 안전 보존 (검증 리포트를 확인해 주세요)"
+                    )
+                else:
+                    msg = f"무손실 검증 이동 완료: 총 {report.deleted_count}개 파일 100% 검증 후 원본 정리 완료"
+            else:
+                msg = "전송이 성공적으로 완료되었습니다."
+            self.finished_signal.emit(True, msg, report)
         except InterruptedError as e:
-            self.finished_signal.emit(False, str(e))
+            rep = self.engine.last_report
+            self.finished_signal.emit(False, str(e), rep if (rep and rep.total_files > 0) else None)
         except Exception as e:
-            self.finished_signal.emit(False, f"오류 발생: {e}")
+            rep = self.engine.last_report
+            self.finished_signal.emit(
+                False, f"오류 발생: {e}", rep if (rep and rep.total_files > 0) else None
+            )
 
 
 class CloudPane(QWidget):
@@ -245,6 +351,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.rclone = rclone
         self.worker: Optional[TransferWorker] = None
+        self.last_report: Optional[TransferReport] = None
 
         self.setWindowTitle("CloudBridge Mac — GDrive · OneDrive · iCloud (API + Local Bridge)")
         self.resize(1240, 780)
@@ -295,6 +402,14 @@ class MainWindow(QMainWindow):
         self.chk_fix_korean.setChecked(True)
         guard_row.addWidget(self.chk_fix_korean)
 
+        self.chk_verify_move = QCheckBox("무결성 검증 이동")
+        self.chk_verify_move.setToolTip(
+            "드라이브 간 이동 시 먼저 복사한 뒤 해시·크기 무결성 및 업로드 완료(Sync Gate)를 검증하고 "
+            "통과한 파일만 원본을 삭제합니다. 실패한 파일은 원본을 자동 보호합니다."
+        )
+        self.chk_verify_move.setChecked(True)
+        guard_row.addWidget(self.chk_verify_move)
+
         guard_row.addSpacing(12)
         guard_row.addWidget(QLabel("배치(GB):"))
         self.spin_batch = QDoubleSpinBox()
@@ -341,10 +456,19 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(btn_row)
 
         prog_row = QHBoxLayout()
+        self.stage_label = QLabel("대기")
+        self.stage_label.setStyleSheet(
+            "padding: 2px 8px; border-radius: 10px; background: #e8f4fd; color: #1d4ed8; font-weight: bold;"
+        )
         self.progress_bar = QProgressBar()
         self.status_label = QLabel("대기 중")
+        self.btn_report = QPushButton("📋 검증 리포트")
+        self.btn_report.setEnabled(False)
+        self.btn_report.clicked.connect(self.open_report_dialog)
+        prog_row.addWidget(self.stage_label)
         prog_row.addWidget(self.progress_bar, 2)
         prog_row.addWidget(self.status_label, 3)
+        prog_row.addWidget(self.btn_report)
         main_layout.addLayout(prog_row)
 
         self.log_box = QPlainTextEdit()
@@ -468,10 +592,12 @@ class MainWindow(QMainWindow):
             force_evict_after_read=self.chk_force_evict.isChecked(),
             auto_fallback_mode_a=self.chk_fallback.isChecked(),
             fix_korean_filenames=self.chk_fix_korean.isChecked(),
+            verify_before_delete=self.chk_verify_move.isChecked(),
         )
 
         self.set_busy(True)
         self.progress_bar.setValue(0)
+        self.stage_label.setText("준비 중")
         self.worker = TransferWorker(
             rclone=self.rclone,
             src=src_pane.current_endpoint,
@@ -483,8 +609,26 @@ class MainWindow(QMainWindow):
         )
         self.worker.log_signal.connect(self.append_log)
         self.worker.progress_signal.connect(self.on_progress)
+        self.worker.stage_signal.connect(self.on_stage)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
+
+    def on_stage(self, stage: str, _detail: str) -> None:
+        labels = {
+            "copy": "1/4 복사 중",
+            "verify": "2/4 무결성 검증",
+            "sync_gate": "3/4 업로드 확인",
+            "commit": "4/4 원본 정리",
+            "done": "완료",
+            "idle": "대기",
+        }
+        self.stage_label.setText(labels.get(stage, stage))
+
+    def open_report_dialog(self) -> None:
+        if not self.last_report:
+            return
+        dlg = VerificationReportDialog(self.last_report, self)
+        dlg.exec()
 
     def cancel_transfer(self) -> None:
         if self.worker:
@@ -496,13 +640,22 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(done)
         self.status_label.setText(f"[{done}/{total}] {msg}")
 
-    def on_finished(self, ok: bool, msg: str) -> None:
+    def on_finished(self, ok: bool, msg: str, report: Optional[TransferReport]) -> None:
         self.set_busy(False)
         self.append_log(msg)
         self.status_label.setText("완료" if ok else "중단됨")
         self.left_pane.refresh()
         self.right_pane.refresh()
         self.update_disk_label()
+        if report is not None and report.total_files > 0:
+            self.last_report = report
+            self.btn_report.setEnabled(True)
+            if report.protected_count > 0:
+                self.btn_report.setText(f"🛡️ 검증 리포트 (보호 {report.protected_count})")
+            else:
+                self.btn_report.setText(f"📋 검증 리포트 ({report.verified_count}/{report.total_files})")
+            if report.verified_move_enabled or report.protected_count > 0:
+                self.open_report_dialog()
         if not ok:
             QMessageBox.warning(self, "전송 결과", msg)
 

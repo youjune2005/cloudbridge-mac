@@ -9,6 +9,27 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 
+#[derive(Debug, Clone)]
+pub struct FileStat {
+    pub size: i64,
+    pub is_dir: bool,
+    pub hash: Option<String>,
+    #[allow(dead_code)]
+    pub mod_time: String,
+}
+
+pub fn negotiate_common_hash(src_hashes: &[String], dst_hashes: &[String]) -> Option<String> {
+    const PRIORITY: [&str; 4] = ["sha256", "md5", "sha1", "quickxor"];
+    for algo in PRIORITY {
+        let in_src = src_hashes.iter().any(|h| h.eq_ignore_ascii_case(algo));
+        let in_dst = dst_hashes.iter().any(|h| h.eq_ignore_ascii_case(algo));
+        if in_src && in_dst {
+            return Some(algo.to_string());
+        }
+    }
+    None
+}
+
 pub fn find_rclone() -> Result<String, String> {
     // S-06: PATH 하이재킹 방어를 위해 신뢰된 macOS 고정 설치 경로를 최우선 탐색
     for candidate in ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"] {
@@ -334,6 +355,88 @@ impl RcloneClient {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn rmdirs(&self, fs: &str, remote: &str, leave_root: bool) -> Result<(), String> {
+        self.call(
+            "/operations/rmdirs",
+            json!({
+                "fs": fs,
+                "remote": remote.trim_matches('/'),
+                "leaveRoot": leave_root,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fs_hashes(&self, fs: &str) -> Vec<String> {
+        match self.call("/operations/fsinfo", json!({ "fs": fs })).await {
+            Ok(data) => data
+                .get("Hashes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 단일 파일의 크기·수정시각 및 (요청 시) 지정 해시 1종만 효율적으로 조회합니다.
+    pub async fn stat_file(
+        &self,
+        fs: &str,
+        remote: &str,
+        hash_type: Option<&str>,
+    ) -> Result<Option<FileStat>, String> {
+        let mut opt = json!({ "filesOnly": true });
+        if let Some(ht) = hash_type {
+            opt["showHash"] = json!(true);
+            opt["hashTypes"] = json!([ht]);
+        }
+        let data = self
+            .call(
+                "/operations/stat",
+                json!({
+                    "fs": fs,
+                    "remote": remote.trim_matches('/'),
+                    "opt": opt,
+                }),
+            )
+            .await?;
+
+        let Some(item) = data.get("item").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+
+        let size = item.get("Size").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let is_dir = item.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mod_time = item
+            .get("ModTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let hash = hash_type.and_then(|ht| {
+            item.get("Hashes")
+                .and_then(|h| h.as_object())
+                .and_then(|map| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(ht))
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+        });
+
+        Ok(Some(FileStat {
+            size,
+            is_dir,
+            hash,
+            mod_time,
+        }))
     }
 
     pub async fn copy_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {

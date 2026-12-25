@@ -101,6 +101,12 @@
           <span>한글명 자동 보정</span>
         </label>
 
+        <label class="toggle-item" title="이동 시 바로 삭제하지 않고 복사 → 크기·해시 검증 → (로컬 브리지 Sync Gate) 통과 후에만 원본을 안전하게 삭제합니다">
+          <input type="checkbox" id="chk-verify-move" checked />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+          <span>무결성 검증 이동</span>
+        </label>
+
         <div class="guard-divider"></div>
 
         <label class="num-pill">
@@ -245,6 +251,20 @@
 
     <!-- 하단 전송 진행률 및 활동 로그 독 -->
     <footer class="bottom-dock glass-card">
+      <div class="stage-row">
+        <div class="stage-stepper" id="stage-stepper" aria-label="4단계 무손실 검증 진행 상태">
+          <span class="stage-chip" data-stage="copy">① 복사</span>
+          <span class="stage-arrow">›</span>
+          <span class="stage-chip" data-stage="verify">② 무결성 검증</span>
+          <span class="stage-arrow">›</span>
+          <span class="stage-chip" data-stage="sync_gate">③ 클라우드 동기화</span>
+          <span class="stage-arrow">›</span>
+          <span class="stage-chip" data-stage="commit">④ 원본 정리</span>
+        </div>
+        <button id="btn-open-report" class="btn btn-chip report-trigger hidden" title="최근 전송의 파일별 검증 결과를 자세히 확인합니다">
+          📋 검증 리포트
+        </button>
+      </div>
       <div class="progress-row">
         <div class="progress-bar-wrap">
           <div class="progress-fill" id="progress-fill"></div>
@@ -394,6 +414,46 @@
           <button id="wiz-btn-cancel" class="btn btn-danger" disabled>⛔ 진행 중인 작업 취소</button>
         </div>
         <button id="wiz-btn-close" class="btn btn-primary">닫기 (메인 화면 반영)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 📋 무결성 검증 리포트 모달 -->
+  <div class="modal-backdrop hidden" id="report-backdrop" role="dialog" aria-modal="true" aria-labelledby="report-title">
+    <div class="report-modal glass-card">
+      <div class="wizard-header">
+        <div>
+          <h2 id="report-title">전송 무결성 검증 리포트</h2>
+          <p class="wizard-sub" id="report-subtitle">각 파일의 도착 여부·크기·해시 검증 및 원본 처리 결과를 한눈에 확인합니다.</p>
+        </div>
+        <button id="report-close-x" class="btn-icon" aria-label="닫기">✕</button>
+      </div>
+
+      <div class="report-summary-grid" id="report-summary-grid"></div>
+
+      <div class="report-toolbar">
+        <div class="wiz-tabs" id="report-filter-tabs">
+          <button class="wiz-tab active" data-rfilter="all">전체</button>
+          <button class="wiz-tab" data-rfilter="verified">✅ 검증 완료</button>
+          <button class="wiz-tab" data-rfilter="protected">🛡️ 원본 보호/주의</button>
+        </div>
+        <span class="report-algo-pill" id="report-algo-pill">검증 기준: -</span>
+      </div>
+
+      <div class="report-table-wrap">
+        <div class="report-table-head">
+          <span>도착 파일 경로</span>
+          <span class="r-right">크기</span>
+          <span>검증 결과</span>
+          <span>해시</span>
+          <span class="r-center">원본 상태</span>
+        </div>
+        <div class="report-table-body" id="report-table-body"></div>
+      </div>
+
+      <div class="wiz-footer">
+        <span class="wizard-sub" id="report-foot-note">검증에 실패하거나 동기화가 미확정된 파일은 원본이 절대 삭제되지 않습니다.</span>
+        <button id="report-close-btn" class="btn btn-primary">확인 완료</button>
       </div>
     </div>
   </div>

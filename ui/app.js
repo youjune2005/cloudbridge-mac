@@ -93,9 +93,10 @@ function appendLogLine(container, msg) {
   line.className = "log-line";
   if (msg.includes("✅") || msg.includes("✓")) line.classList.add("ok");
   else if (msg.includes("❌")) line.classList.add("err");
+  else if (msg.includes("🛡️")) line.classList.add("shield");
   else if (msg.includes("⚠️")) line.classList.add("warn");
   else if (msg.includes("✨")) line.classList.add("fix");
-  else if (msg.includes("🔒") || msg.includes("🧹")) line.classList.add("gate");
+  else if (msg.includes("🔒") || msg.includes("🧹") || msg.includes("🔍")) line.classList.add("gate");
   line.textContent = msg;
   container.appendChild(line);
   container.scrollTop = container.scrollHeight;
@@ -437,6 +438,168 @@ let isTransferring = false;
 let wizardBusy = false;
 let wizardRemotes = new Set();
 let icloudContinueState = null;
+let lastTransferReport = null;
+let reportFilter = "all";
+
+const STAGE_ORDER = ["copy", "verify", "sync_gate", "commit"];
+
+function updateStageStepper(stage) {
+  const chips = document.querySelectorAll("#stage-stepper .stage-chip");
+  if (stage === "idle") {
+    chips.forEach((c) => c.classList.remove("active", "done"));
+    return;
+  }
+  if (stage === "done") {
+    chips.forEach((c) => {
+      c.classList.remove("active");
+      c.classList.add("done");
+    });
+    return;
+  }
+  const activeIdx = STAGE_ORDER.indexOf(stage);
+  chips.forEach((c) => {
+    const idx = STAGE_ORDER.indexOf(c.dataset.stage);
+    c.classList.toggle("done", idx >= 0 && idx < activeIdx);
+    c.classList.toggle("active", idx === activeIdx);
+  });
+}
+
+function updateReportTrigger(report) {
+  const btn = document.getElementById("btn-open-report");
+  if (!report || report.total_files === 0) {
+    btn.classList.add("hidden");
+    return;
+  }
+  btn.classList.remove("hidden", "ok", "warn");
+  if (report.protected_count > 0) {
+    btn.classList.add("warn");
+    btn.textContent = `🛡️ 검증 리포트 (원본 보호 ${report.protected_count}건)`;
+  } else if (report.move_mode && report.verified_move_enabled) {
+    btn.classList.add("ok");
+    btn.textContent = `✅ 검증 리포트 (${report.verified_count}/${report.total_files} 확인)`;
+  } else {
+    btn.classList.add("ok");
+    btn.textContent = `📋 전송 리포트 (${report.total_files}건)`;
+  }
+}
+
+function renderReportModal(report) {
+  if (!report) return;
+  const subEl = document.getElementById("report-subtitle");
+  if (report.move_mode && report.verified_move_enabled) {
+    subEl.textContent =
+      report.protected_count > 0
+        ? `총 ${report.total_files}개 중 ${report.deleted_count}개 검증·삭제 완료, ${report.protected_count}개는 안전을 위해 원본을 보존했습니다.`
+        : `총 ${report.total_files}개 파일이 도착지에 안전하게 전송 및 검증되어 원본 정리가 완료되었습니다.`;
+  } else {
+    subEl.textContent = `총 ${report.total_files}개 항목의 전송 결과입니다.`;
+  }
+
+  const algoEl = document.getElementById("report-algo-pill");
+  algoEl.textContent = report.hash_algo
+    ? `검증 기준: ${report.hash_algo.toUpperCase()} 해시 + 바이트 크기`
+    : report.verified_move_enabled
+      ? "검증 기준: 파일 존재 + 바이트 크기 (실용형)"
+      : "검증 기준: 일반 전송";
+
+  const grid = document.getElementById("report-summary-grid");
+  const kpis = [
+    {
+      cls: "",
+      label: "전체 대상 파일",
+      val: `${report.total_files}개`,
+      sub: formatBytes(report.total_bytes),
+    },
+    {
+      cls: report.verified_count === report.total_files ? "ok" : "",
+      label: "✅ 무결성 검증 통과",
+      val: `${report.verified_count}개`,
+      sub: `해시 ${report.hash_verified_count} · 크기 ${report.size_verified_count}`,
+    },
+    {
+      cls: report.deleted_count > 0 ? "ok" : "",
+      label: "🗑️ 원본 안전 삭제",
+      val: `${report.deleted_count}개`,
+      sub: report.move_mode ? "검증 통과 후 삭제" : "복사 모드(미삭제)",
+    },
+    {
+      cls: report.protected_count > 0 ? "warn" : "",
+      label: "🛡️ 원본 안전 보존",
+      val: `${report.protected_count}개`,
+      sub: report.protected_count > 0 ? "검증 미확정 파일 보호됨" : "누락·실패 없음",
+    },
+  ];
+  const gridFrag = document.createDocumentFragment();
+  kpis.forEach((k) => {
+    const card = createEl("div", `report-kpi ${k.cls}`.trim());
+    card.append(
+      createEl("span", "kpi-label", k.label),
+      createEl("strong", "kpi-value", k.val),
+      createEl("span", "kpi-sub", k.sub)
+    );
+    gridFrag.appendChild(card);
+  });
+  grid.replaceChildren(gridFrag);
+
+  const body = document.getElementById("report-table-body");
+  const filtered = report.items.filter((it) => {
+    if (reportFilter === "verified") return it.verified && it.source_action !== "protected";
+    if (reportFilter === "protected") return !it.verified || it.source_action === "protected";
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    const empty = createEl("div", "pane-placeholder");
+    empty.appendChild(createEl("span", "", "해당 조건의 항목이 없습니다."));
+    body.replaceChildren(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  filtered.forEach((it) => {
+    const row = createEl("div", "report-row");
+    const pathEl = createEl("span", "report-path", it.dst_rel);
+    pathEl.title = `출발지: ${it.src_rel}\n도착지: ${it.dst_rel}\n상세: ${it.note}`;
+
+    const sizeEl = createEl("span", "r-right", it.size >= 0 ? formatBytes(it.size) : "-");
+    const methodEl = createEl(
+      "span",
+      `r-badge ${it.verified ? "kept" : "fail"}`,
+      it.method
+    );
+    methodEl.title = it.note;
+
+    const hashEl = createEl("span", "r-hash", it.hash_short ? `${it.hash_short}…` : "-");
+
+    const srcWrap = createEl("div", "r-center");
+    let srcLabel = "복사 유지";
+    let srcCls = "kept";
+    if (it.source_action === "deleted") {
+      srcLabel = "✅ 안전 삭제";
+      srcCls = "deleted";
+    } else if (it.source_action === "protected") {
+      srcLabel = "🛡️ 원본 보존";
+      srcCls = "protected";
+    }
+    const srcBadge = createEl("span", `r-badge ${srcCls}`, srcLabel);
+    srcBadge.title = it.note;
+    srcWrap.appendChild(srcBadge);
+
+    row.append(pathEl, sizeEl, methodEl, hashEl, srcWrap);
+    frag.appendChild(row);
+  });
+  body.replaceChildren(frag);
+}
+
+function openReportModal() {
+  if (!lastTransferReport) return;
+  renderReportModal(lastTransferReport);
+  document.getElementById("report-backdrop").classList.remove("hidden");
+}
+
+function closeReportModal() {
+  document.getElementById("report-backdrop").classList.add("hidden");
+}
 
 function getSelectedModes() {
   return {
@@ -484,9 +647,11 @@ async function startTransfer(srcPane, dstPane, moveMode) {
     force_evict_after_read: document.getElementById("chk-force-evict").checked,
     auto_fallback_mode_a: document.getElementById("chk-fallback").checked,
     fix_korean_filenames: document.getElementById("chk-fix-korean").checked,
+    verify_before_delete: document.getElementById("chk-verify-move").checked,
   };
 
   setTransferBusy(true);
+  updateStageStepper("copy");
   progressFill.style.width = "0%";
   statusText.textContent = "전송 준비 중...";
 
@@ -503,6 +668,7 @@ async function startTransfer(srcPane, dstPane, moveMode) {
     });
   } catch (e) {
     setTransferBusy(false);
+    updateStageStepper("idle");
     statusText.textContent = "대기 중";
     showToast(String(e), "err");
   }
@@ -815,12 +981,23 @@ function bindEvents() {
   document.getElementById("btn-r2l-move").addEventListener("click", () => startTransfer(rightPane, leftPane, true));
   document.getElementById("btn-cancel").addEventListener("click", cancelTransfer);
   document.getElementById("btn-clear-log").addEventListener("click", () => (logConsole.innerHTML = ""));
-
-  // 마법사 탭 전환
-  document.querySelectorAll(".wiz-tab").forEach((btn) => {
+  document.getElementById("btn-open-report").addEventListener("click", openReportModal);
+  document.getElementById("report-close-x").addEventListener("click", closeReportModal);
+  document.getElementById("report-close-btn").addEventListener("click", closeReportModal);
+  document.querySelectorAll("#report-filter-tabs .wiz-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".wiz-tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".wiz-panel").forEach((p) => p.classList.remove("active"));
+      document.querySelectorAll("#report-filter-tabs .wiz-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      reportFilter = btn.dataset.rfilter || "all";
+      renderReportModal(lastTransferReport);
+    });
+  });
+
+  // 마법사 탭 전환 (#wizard-backdrop 범위로 한정해 리포트 필터 탭과 충돌 방지)
+  document.querySelectorAll("#wizard-backdrop .wiz-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#wizard-backdrop .wiz-tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll("#wizard-backdrop .wiz-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(`wiz-panel-${btn.dataset.tab}`).classList.add("active");
     });
@@ -885,13 +1062,30 @@ async function setupListeners() {
     statusText.textContent = `[${done}/${total}] ${message}`;
   });
 
+  await listen("transfer-stage", (ev) => {
+    const { stage } = ev.payload || {};
+    if (stage) updateStageStepper(stage);
+  });
+
   await listen("transfer-finished", async (ev) => {
-    const { ok, message } = ev.payload;
+    const { ok, message, report } = ev.payload;
     setTransferBusy(false);
     appendLogLine(logConsole, message);
     progressFill.style.width = ok ? "100%" : progressFill.style.width;
     statusText.textContent = ok ? "완료" : "중단됨";
-    showToast(message, ok ? "ok" : "warn");
+    if (report) {
+      lastTransferReport = report;
+      reportFilter = "all";
+      document.querySelectorAll("#report-filter-tabs .wiz-tab").forEach((b) => {
+        b.classList.toggle("active", b.dataset.rfilter === "all");
+      });
+      updateReportTrigger(report);
+      // 무손실 검증 이동이 완료되면 사용자가 파일별 검증 결과를 바로 직관적으로 확인할 수 있도록 리포트 모달 표시
+      if (report.move_mode && report.verified_move_enabled && report.total_files > 0) {
+        openReportModal();
+      }
+    }
+    showToast(message, ok && !(report && report.protected_count > 0) ? "ok" : "warn");
     await Promise.all([leftPane.refresh(), rightPane.refresh()]);
   });
 

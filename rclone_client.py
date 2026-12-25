@@ -4,9 +4,28 @@ import shutil
 import socket
 import subprocess
 import time
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
+
+
+@dataclass
+class FileStat:
+    size: int
+    is_dir: bool
+    hash_value: Optional[str] = None
+    mod_time: str = ""
+
+
+def negotiate_common_hash(src_hashes: list[str], dst_hashes: list[str]) -> Optional[str]:
+    """두 엔드포인트가 공통으로 지원하는 최적 해시 알고리즘을 우선순위대로 협상합니다."""
+    src_set = {h.lower() for h in src_hashes}
+    dst_set = {h.lower() for h in dst_hashes}
+    for algo in ("sha256", "md5", "sha1", "quickxor"):
+        if algo in src_set and algo in dst_set:
+            return algo
+    return None
 
 
 def _find_rclone() -> str:
@@ -174,6 +193,47 @@ class RcloneClient:
 
     def delete_file(self, fs: str, remote: str) -> None:
         self.call("/operations/deletefile", {"fs": fs, "remote": remote.strip("/")})
+
+    def rmdirs(self, fs: str, remote: str = "", leave_root: bool = False) -> None:
+        self.call(
+            "/operations/rmdirs",
+            {"fs": fs, "remote": remote.strip("/"), "leaveRoot": leave_root},
+        )
+
+    def fs_hashes(self, fs: str) -> list[str]:
+        try:
+            data = self.call("/operations/fsinfo", {"fs": fs})
+        except Exception:
+            return []
+        hashes = data.get("Hashes") or []
+        return [str(h).lower() for h in hashes if isinstance(h, str)]
+
+    def stat_file(
+        self, fs: str, remote: str, hash_type: Optional[str] = None
+    ) -> Optional[FileStat]:
+        opt: dict[str, Any] = {"filesOnly": True}
+        if hash_type:
+            opt["showHash"] = True
+            opt["hashTypes"] = [hash_type]
+        data = self.call(
+            "/operations/stat",
+            {"fs": fs, "remote": remote.strip("/"), "opt": opt},
+        )
+        item = data.get("item")
+        if not isinstance(item, dict):
+            return None
+        size = int(item.get("Size", -1))
+        is_dir = bool(item.get("IsDir", False))
+        mod_time = str(item.get("ModTime", ""))
+        hash_value: Optional[str] = None
+        if hash_type:
+            hashes = item.get("Hashes") or {}
+            if isinstance(hashes, dict):
+                for k, v in hashes.items():
+                    if str(k).lower() == hash_type.lower() and isinstance(v, str) and v:
+                        hash_value = v
+                        break
+        return FileStat(size=size, is_dir=is_dir, hash_value=hash_value, mod_time=mod_time)
 
     def copy_dir(self, src_fs_full: str, dst_fs_full: str) -> int:
         data = self.call(
