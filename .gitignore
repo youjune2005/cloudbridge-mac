@@ -1,0 +1,21 @@
+# Rust / Tauri 빌드 산출물
+src-tauri/target/
+src-tauri/gen/
+src-tauri/bin/cb-macos-bridge
+
+# Python 레거시 가상환경 및 캐시
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# macOS 메타데이터
+.DS_Store
+
+# 민감한 Rclone 설정 및 인증 파일
+*.conf
+rclone.conf
+client_secret*.json
+.env
+*.log

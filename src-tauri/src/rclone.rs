@@ -1,0 +1,378 @@
+use rand::distributions::Alphanumeric;
+use rand::{thread_rng, Rng};
+use serde_json::{json, Value};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
+
+pub fn find_rclone() -> Result<String, String> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("rclone");
+            if candidate.is_file() {
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+    for candidate in ["/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"] {
+        if Path::new(candidate).is_file() {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err("rclone 실행 파일을 찾을 수 없습니다. 'brew install rclone'으로 설치해 주세요.".to_string())
+}
+
+fn find_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("사용 가능한 로컬 포트를 할당하지 못했습니다: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("로컬 포트 조회 실패: {e}"))?
+        .port();
+    Ok(port)
+}
+
+pub fn join_fs_path(fs: &str, subpath: &str) -> String {
+    let clean = subpath.trim_matches('/');
+    if clean.is_empty() {
+        return fs.to_string();
+    }
+    if fs.ends_with(':') {
+        format!("{fs}{clean}")
+    } else {
+        format!("{}/{clean}", fs.trim_end_matches('/'))
+    }
+}
+
+fn random_token(len: usize) -> String {
+    thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(len)
+        .map(char::from)
+        .collect()
+}
+
+struct RcloneInner {
+    rclone_bin: String,
+    port: u16,
+    user: String,
+    password: String,
+    base_url: String,
+    http: reqwest::Client,
+    proc: Option<Child>,
+}
+
+impl RcloneInner {
+    fn new() -> Result<Self, String> {
+        let rclone_bin = find_rclone()?;
+        let port = find_free_port()?;
+        let user = format!("cb_{}", random_token(8).to_lowercase());
+        let password = random_token(22);
+        let base_url = format!("http://127.0.0.1:{port}");
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("HTTP 클라이언트 초기화 실패: {e}"))?;
+
+        Ok(Self {
+            rclone_bin,
+            port,
+            user,
+            password,
+            base_url,
+            http,
+            proc: None,
+        })
+    }
+
+    async fn start(&mut self) -> Result<(), String> {
+        let child = Command::new(&self.rclone_bin)
+            .args([
+                "rcd",
+                "--rc-addr",
+                &format!("127.0.0.1:{}", self.port),
+                "--rc-user",
+                &self.user,
+                "--rc-pass",
+                &self.password,
+                "--transfers",
+                "4",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("rclone rcd 실행 실패: {e}"))?;
+
+        self.proc = Some(child);
+
+        let url = format!("{}/rc/noop", self.base_url);
+        for _ in 0..50 {
+            match self
+                .http
+                .post(&url)
+                .basic_auth(&self.user, Some(&self.password))
+                .json(&json!({}))
+                .send()
+                .await
+            {
+                Ok(res) if res.status().is_success() => return Ok(()),
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+        Err("rclone rcd 데몬 시작에 실패했습니다.".to_string())
+    }
+
+    async fn shutdown(&mut self) {
+        let url = format!("{}/core/quit", self.base_url);
+        let _ = self
+            .http
+            .post(&url)
+            .basic_auth(&self.user, Some(&self.password))
+            .timeout(Duration::from_secs(2))
+            .json(&json!({}))
+            .send()
+            .await;
+
+        if let Some(mut child) = self.proc.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+
+    async fn restart(&mut self) -> Result<(), String> {
+        self.shutdown().await;
+        self.port = find_free_port()?;
+        self.base_url = format!("http://127.0.0.1:{}", self.port);
+        self.start().await
+    }
+}
+
+#[derive(Clone)]
+pub struct RcloneClient {
+    inner: Arc<RwLock<RcloneInner>>,
+}
+
+impl RcloneClient {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            inner: Arc::new(RwLock::new(RcloneInner::new()?)),
+        })
+    }
+
+    pub async fn start(&self) -> Result<(), String> {
+        let mut guard = self.inner.write().await;
+        guard.start().await
+    }
+
+    pub async fn shutdown(&self) {
+        let mut guard = self.inner.write().await;
+        guard.shutdown().await;
+    }
+
+    pub async fn reload_config(&self) -> Result<(), String> {
+        if let Ok(cfg) = self.config_path().await {
+            if !cfg.is_empty() {
+                let _ = self.call("/config/setpath", json!({ "path": cfg })).await;
+            }
+        }
+        let _ = self.call("/fscache/clear", json!({})).await;
+        let mut guard = self.inner.write().await;
+        guard.restart().await
+    }
+
+    pub async fn rclone_bin(&self) -> String {
+        let guard = self.inner.read().await;
+        guard.rclone_bin.clone()
+    }
+
+    pub async fn call(&self, endpoint: &str, payload: Value) -> Result<Value, String> {
+        let (url, user, password, http) = {
+            let guard = self.inner.read().await;
+            (
+                format!("{}{endpoint}", guard.base_url),
+                guard.user.clone(),
+                guard.password.clone(),
+                guard.http.clone(),
+            )
+        };
+
+        let res = http
+            .post(&url)
+            .basic_auth(&user, Some(&password))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Rclone 통신 오류 ({endpoint}): {e}"))?;
+
+        let status = res.status();
+        let text = res
+            .text()
+            .await
+            .map_err(|e| format!("Rclone 응답 읽기 오류 ({endpoint}): {e}"))?;
+
+        if !status.is_success() {
+            let err_msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or(text);
+            return Err(format!("Rclone API 오류 ({endpoint}): {err_msg}"));
+        }
+
+        if text.trim().is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("Rclone JSON 파싱 오류 ({endpoint}): {e}"))
+        }
+    }
+
+    pub async fn config_path(&self) -> Result<String, String> {
+        let data = self.call("/config/paths", json!({})).await?;
+        Ok(data
+            .get("config")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub async fn list_remotes(&self) -> Result<Vec<String>, String> {
+        let data = self.call("/config/listremotes", json!({})).await?;
+        let remotes = data
+            .get("remotes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(remotes)
+    }
+
+    pub async fn list_dir(&self, fs: &str, remote: &str, recurse: bool) -> Result<Vec<Value>, String> {
+        let mut payload = json!({
+            "fs": fs,
+            "remote": remote.trim_matches('/'),
+        });
+        if recurse {
+            payload["opt"] = json!({ "recurse": true, "filesOnly": true });
+        }
+        let data = self.call("/operations/list", payload).await?;
+        let entries = data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(entries)
+    }
+
+    pub async fn copy_file(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+    ) -> Result<i64, String> {
+        let data = self
+            .call(
+                "/operations/copyfile",
+                json!({
+                    "srcFs": src_fs,
+                    "srcRemote": src_remote.trim_matches('/'),
+                    "dstFs": dst_fs,
+                    "dstRemote": dst_remote.trim_matches('/'),
+                    "_async": true,
+                }),
+            )
+            .await?;
+        data.get("jobid")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+    }
+
+    pub async fn move_file(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+    ) -> Result<i64, String> {
+        let data = self
+            .call(
+                "/operations/movefile",
+                json!({
+                    "srcFs": src_fs,
+                    "srcRemote": src_remote.trim_matches('/'),
+                    "dstFs": dst_fs,
+                    "dstRemote": dst_remote.trim_matches('/'),
+                    "_async": true,
+                }),
+            )
+            .await?;
+        data.get("jobid")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+    }
+
+    pub async fn delete_file(&self, fs: &str, remote: &str) -> Result<(), String> {
+        self.call(
+            "/operations/deletefile",
+            json!({
+                "fs": fs,
+                "remote": remote.trim_matches('/'),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn copy_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {
+        let data = self
+            .call(
+                "/sync/copy",
+                json!({
+                    "srcFs": src_fs_full,
+                    "dstFs": dst_fs_full,
+                    "_async": true,
+                }),
+            )
+            .await?;
+        data.get("jobid")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+    }
+
+    pub async fn move_dir(&self, src_fs_full: &str, dst_fs_full: &str) -> Result<i64, String> {
+        let data = self
+            .call(
+                "/sync/move",
+                json!({
+                    "srcFs": src_fs_full,
+                    "dstFs": dst_fs_full,
+                    "deleteEmptySrcDirs": true,
+                    "_async": true,
+                }),
+            )
+            .await?;
+        data.get("jobid")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+    }
+
+    pub async fn job_status(&self, jobid: i64) -> Result<Value, String> {
+        self.call("/job/status", json!({ "jobid": jobid })).await
+    }
+
+    pub async fn stop_job(&self, jobid: i64) {
+        let _ = self.call("/job/stop", json!({ "jobid": jobid })).await;
+    }
+
+    pub async fn stats(&self) -> Result<Value, String> {
+        self.call("/core/stats", json!({})).await
+    }
+}
