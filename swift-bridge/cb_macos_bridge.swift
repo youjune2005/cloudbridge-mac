@@ -18,6 +18,7 @@ struct DiscoverResponse: Codable {
 
 struct DiskFreeResponse: Codable {
     let free_bytes: UInt64
+    let total_bytes: UInt64
 }
 
 struct UploadStateResponse: Codable {
@@ -97,7 +98,8 @@ func handleDiskFree(_ pathArg: String?) {
     do {
         let attrs = try FileManager.default.attributesOfFileSystem(forPath: target)
         if let freeNum = attrs[.systemFreeSize] as? NSNumber {
-            emitJSON(DiskFreeResponse(free_bytes: freeNum.uint64Value))
+            let totalNum = (attrs[.systemSize] as? NSNumber)?.uint64Value ?? 0
+            emitJSON(DiskFreeResponse(free_bytes: freeNum.uint64Value, total_bytes: totalNum))
             return
         }
     } catch {
@@ -107,9 +109,10 @@ func handleDiskFree(_ pathArg: String?) {
     var statBuf = statvfs()
     if statvfs(target, &statBuf) == 0 {
         let freeBytes = UInt64(statBuf.f_bavail) * UInt64(statBuf.f_frsize)
-        emitJSON(DiskFreeResponse(free_bytes: freeBytes))
+        let totalBytes = UInt64(statBuf.f_blocks) * UInt64(statBuf.f_frsize)
+        emitJSON(DiskFreeResponse(free_bytes: freeBytes, total_bytes: totalBytes))
     } else {
-        emitJSON(DiskFreeResponse(free_bytes: 0))
+        emitJSON(DiskFreeResponse(free_bytes: 0, total_bytes: 0))
     }
 }
 

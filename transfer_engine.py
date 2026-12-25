@@ -9,7 +9,21 @@ import macos_bridge
 from rclone_client import FileStat, RcloneClient, join_fs_path, negotiate_common_hash
 
 GB = 1024 ** 3
+MB = 1024 ** 2
 MAX_VERIFY_RETRIES = 2
+
+HARD_MIN_RESERVE_GB = 4.0
+BASE_RESERVE_RATIO = 0.04
+BASE_RESERVE_MIN_GB = 10.0
+BASE_RESERVE_MAX_GB = 30.0
+TIGHT_DISK_RESERVE_RATIO = 0.65
+DISK_BATCH_FRACTION = 0.25
+TARGET_CYCLE_SECS = 60.0
+WARMUP_SPEED_BPS = 20.0 * MB
+EWMA_ALPHA = 0.4
+MIN_BATCH_GB = 0.25
+MAX_BATCH_GB = 16.0
+MAX_FILES_PER_BRIDGE_BATCH = 150
 
 
 def _validate_rel_path(path: str, allow_empty: bool = False) -> str:
@@ -71,6 +85,93 @@ class DiskGuardConfig:
     auto_fallback_mode_a: bool = True
     fix_korean_filenames: bool = True
     verify_before_delete: bool = True
+    auto_tune: bool = True
+
+
+@dataclass
+class AdaptiveDiskGuardPlan:
+    free_bytes: int
+    total_bytes: int
+    reserve_bytes: int
+    avail_buffer_bytes: int
+    batch_limit_bytes: int
+    max_files_per_batch: int
+    speed_bps: float
+    speed_measured: bool
+    disk_multiplier: int
+    remaining_bytes: int
+    remaining_files: int
+
+
+def update_ewma_speed(prev_bps: Optional[float], num_bytes: int, elapsed_secs: float) -> Optional[float]:
+    """실시간 EWMA(지수이동평균) 네트워크 처리량 갱신기 (작은 노이즈 파일 왜곡 방지)."""
+    if num_bytes < MB or elapsed_secs < 0.25:
+        return prev_bps
+    sample = max(0.5 * MB, min(2000.0 * MB, num_bytes / elapsed_secs))
+    if prev_bps is not None and prev_bps > 0.0:
+        return EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * prev_bps
+    return sample
+
+
+def compute_adaptive_plan(
+    free_bytes: int,
+    total_bytes: int,
+    measured_speed_bps: Optional[float],
+    remaining_bytes: int,
+    remaining_files: int,
+    disk_multiplier: int = 1,
+) -> AdaptiveDiskGuardPlan:
+    """Mac SSD 여유/전체 용량 + 실측 인터넷 속도(EWMA) + 전송 파일 규모로 최적 배치·최소여유를 자동 산출합니다."""
+    mult = max(1, disk_multiplier)
+    free_f = float(max(0, free_bytes))
+    total_f = float(total_bytes) if total_bytes > 0 else max(free_f, 256.0 * GB)
+
+    r_base = max(BASE_RESERVE_MIN_GB * GB, min(BASE_RESERVE_MAX_GB * GB, total_f * BASE_RESERVE_RATIO))
+    r_tight = max(HARD_MIN_RESERVE_GB * GB, free_f * TIGHT_DISK_RESERVE_RATIO)
+    reserve_bytes = int(round(max(0.0, min(r_base, r_tight))))
+
+    avail_buffer_bytes = max(0, free_bytes - reserve_bytes) // mult
+    avail_f = float(avail_buffer_bytes)
+    b_disk = avail_f * DISK_BATCH_FRACTION
+
+    if measured_speed_bps is not None and measured_speed_bps >= 0.25 * MB:
+        speed_bps = measured_speed_bps
+        speed_measured = True
+    else:
+        speed_bps = WARMUP_SPEED_BPS
+        speed_measured = False
+
+    b_net = max(MIN_BATCH_GB * GB, min(MAX_BATCH_GB * GB, speed_bps * TARGET_CYCLE_SECS))
+    avg_file = (remaining_bytes / remaining_files) if remaining_files > 0 else 0.0
+    target_with_avg = max(b_net, min(avg_file * 2.0, b_disk))
+    b_opt = min(b_disk, target_with_avg)
+
+    if remaining_bytes > 0:
+        rem_f = float(remaining_bytes)
+        single_shot_cap = min(b_disk, b_net * 1.5, MAX_BATCH_GB * GB)
+        if rem_f <= single_shot_cap:
+            b_opt = rem_f
+
+    if avail_buffer_bytes == 0:
+        batch_limit_bytes = 0
+    else:
+        lo = min(MIN_BATCH_GB * GB, avail_f)
+        hi = min(MAX_BATCH_GB * GB, avail_f)
+        batch_limit_bytes = int(round(max(lo, min(hi, b_opt))))
+
+    return AdaptiveDiskGuardPlan(
+        free_bytes=free_bytes,
+        total_bytes=total_bytes if total_bytes > 0 else int(total_f),
+        reserve_bytes=reserve_bytes,
+        avail_buffer_bytes=avail_buffer_bytes,
+        batch_limit_bytes=batch_limit_bytes,
+        max_files_per_batch=MAX_FILES_PER_BRIDGE_BATCH,
+        speed_bps=speed_bps,
+        speed_measured=speed_measured,
+        disk_multiplier=mult,
+        remaining_bytes=remaining_bytes,
+        remaining_files=remaining_files,
+    )
 
 
 @dataclass
@@ -234,14 +335,21 @@ class TransferEngine:
         log_cb: Callable[[str], None],
         progress_cb: Callable[[int, int, str], None],
         stage_cb: Optional[Callable[[str, str], None]] = None,
+        plan_cb: Optional[Callable[[AdaptiveDiskGuardPlan], None]] = None,
+        initial_speed_bps: Optional[float] = None,
     ) -> None:
         self.rclone = rclone
         self.log = log_cb
         self.progress = progress_cb
         self.stage_cb = stage_cb
+        self.plan_cb = plan_cb
         self.cancel_event = threading.Event()
         self._active_jobid: Optional[int] = None
         self.last_report: Optional[TransferReport] = None
+        self.ewma_speed_bps: Optional[float] = initial_speed_bps
+
+    def _record_throughput(self, num_bytes: int, elapsed_secs: float) -> None:
+        self.ewma_speed_bps = update_ewma_speed(self.ewma_speed_bps, num_bytes, elapsed_secs)
 
     def _emit_stage(self, stage: str, detail: str) -> None:
         if self.stage_cb:
@@ -529,8 +637,10 @@ class TransferEngine:
                 src_stat = self.rclone.stat_file(src.fs, task.src_rel, common_hash)
             except Exception:
                 src_stat = None
+            t0 = time.monotonic()
             jobid = self.rclone.copy_file(src.fs, task.src_rel, dst.fs, task.dst_rel)
             self._wait_job(jobid)
+            self._record_throughput(task.size, time.monotonic() - t0)
             copied_tasks.append((task, src_stat))
         self.log(f"  ✓ 1단계 복사 완료 ({total}/{total}개)")
 
@@ -769,15 +879,43 @@ class TransferEngine:
     def _make_next_batch(
         self, queue: list[FileTask], guard: DiskGuardConfig, disk_multiplier: int
     ) -> tuple[list[FileTask], Optional[FileTask]]:
-        free_bytes = macos_bridge.get_free_disk_bytes()
-        reserve_bytes = int(guard.reserve_gb * GB)
-        avail_buffer = max(0, free_bytes - reserve_bytes) // disk_multiplier
-        batch_limit = min(int(guard.batch_gb * GB), avail_buffer)
+        free_bytes, total_bytes = macos_bridge.get_disk_space_bytes()
+        remaining_bytes = sum(t.size for t in queue)
+        remaining_files = len(queue)
 
-        self.log(
-            f"💾 SSD 여유: {free_bytes / GB:.2f} GB | "
-            f"실효 배치 한도(x{disk_multiplier}): {batch_limit / GB:.2f} GB"
-        )
+        if guard.auto_tune:
+            plan = compute_adaptive_plan(
+                free_bytes=free_bytes,
+                total_bytes=total_bytes,
+                measured_speed_bps=self.ewma_speed_bps,
+                remaining_bytes=remaining_bytes,
+                remaining_files=remaining_files,
+                disk_multiplier=disk_multiplier,
+            )
+            if self.plan_cb:
+                self.plan_cb(plan)
+            speed_tag = (
+                f"실측 {plan.speed_bps / MB:.1f} MB/s"
+                if plan.speed_measured
+                else f"초기 탐색 {plan.speed_bps / MB:.0f} MB/s"
+            )
+            self.log(
+                f"🧠 [자동 Disk Guard] SSD {plan.free_bytes / GB:.1f}/{plan.total_bytes / GB:.0f} GB · "
+                f"{speed_tag} · 잔여 {plan.remaining_bytes / GB:.2f} GB ({plan.remaining_files}개, ×{plan.disk_multiplier}) "
+                f"→ 최적 배치 {plan.batch_limit_bytes / GB:.2f} GB | 최소여유 {plan.reserve_bytes / GB:.1f} GB"
+            )
+            avail_buffer = plan.avail_buffer_bytes
+            batch_limit = plan.batch_limit_bytes
+            max_files = plan.max_files_per_batch
+        else:
+            reserve_bytes = int(guard.reserve_gb * GB)
+            avail_buffer = max(0, free_bytes - reserve_bytes) // disk_multiplier
+            batch_limit = min(int(guard.batch_gb * GB), avail_buffer)
+            max_files = MAX_FILES_PER_BRIDGE_BATCH
+            self.log(
+                f"💾 SSD 여유: {free_bytes / GB:.2f} GB | "
+                f"실효 배치 한도(×{disk_multiplier}): {batch_limit / GB:.2f} GB"
+            )
 
         if not queue:
             return [], None
@@ -789,11 +927,11 @@ class TransferEngine:
         acc = 0
         while queue:
             nxt = queue[0]
-            if batch and (acc + nxt.size > batch_limit):
+            if batch and (acc + nxt.size > batch_limit or len(batch) >= max_files):
                 break
             batch.append(queue.pop(0))
             acc += nxt.size
-            if acc >= batch_limit:
+            if acc >= batch_limit or len(batch) >= max_files:
                 break
         return batch, None
 
@@ -955,6 +1093,8 @@ class TransferEngine:
             # Case 1: 로컬 브리지(Mode B) → 원격 API(Mode A)
             if src.is_local_bridge and not dst.is_local_bridge:
                 assert src.local_root is not None
+                batch_t0 = time.monotonic()
+                batch_bytes_done = 0
                 for task in batch:
                     src_local = _safe_local_path(src.local_root, task.src_rel)
                     fname = Path(task.dst_rel).name
@@ -965,8 +1105,11 @@ class TransferEngine:
 
                     if verify_move:
                         # 1) 복사 전용 (이 과정에서 dataless 파일이 자연스럽게 로컬에 Hydrate됨)
+                        ft0 = time.monotonic()
                         jobid = self.rclone.copy_file(src.fs, task.src_rel, dst.fs, task.dst_rel)
                         self._wait_job(jobid)
+                        batch_bytes_done += task.size
+                        self._record_throughput(task.size, time.monotonic() - ft0)
 
                         # 2) Evict 전에 로컬 SSD 해시 + 원격 서버 stat 해시 대조 (재다운로드 0!)
                         self._emit_stage("verify", f"로컬↔원격 해시 검증 중: {fname}")
@@ -1038,12 +1181,15 @@ class TransferEngine:
                                 )
                             )
                     else:
+                        ft0 = time.monotonic()
                         jobid = (
                             self.rclone.move_file(src.fs, task.src_rel, dst.fs, task.dst_rel)
                             if move
                             else self.rclone.copy_file(src.fs, task.src_rel, dst.fs, task.dst_rel)
                         )
                         self._wait_job(jobid)
+                        batch_bytes_done += task.size
+                        self._record_throughput(task.size, time.monotonic() - ft0)
 
                         if (not move) and (not was_local or guard.force_evict_after_read):
                             self._try_evict(src_local, src.provider)
@@ -1064,12 +1210,15 @@ class TransferEngine:
 
                     done += 1
                     self.progress(done, total, f"완료: {fname}")
+                self._record_throughput(batch_bytes_done, time.monotonic() - batch_t0)
                 time.sleep(0.5)
                 continue
 
             # Case 2: 타 클라우드(또는 브리지) → 로컬 브리지 (로컬 해시 검증 + Sync Gate + 안정화 재확인)
             assert dst.local_root is not None
             written_records: list[tuple[FileTask, Path, Optional[VerifyOutcome]]] = []
+            c2_t0 = time.monotonic()
+            c2_bytes_done = 0
 
             for task in batch:
                 src_local = (
@@ -1092,8 +1241,11 @@ class TransferEngine:
 
                 self._emit_stage("copy", f"로컬 브리지 수신 중: {dst_name}")
                 self.progress(done, total, f"로컬 브리지 수신 중: {dst_name}")
+                ft0 = time.monotonic()
                 jobid = self.rclone.copy_file(src.fs, task.src_rel, dst.fs, task.dst_rel)
                 self._wait_job(jobid)
+                c2_bytes_done += task.size
+                self._record_throughput(task.size, time.monotonic() - ft0)
 
                 local_verify: Optional[VerifyOutcome] = None
                 if verify_move:
@@ -1122,6 +1274,7 @@ class TransferEngine:
 
                 written_records.append((task, dst_local, local_verify))
 
+            self._record_throughput(c2_bytes_done, time.monotonic() - c2_t0)
             self._emit_stage("sync_gate", f"[{dst.label}] 클라우드 서버 업로드 완료 대기 중...")
             self.log(f"🔒 Sync Gate: [{dst.label}] 클라우드 서버 업로드 완료 대기 중...")
             for task, dst_local, local_verify in written_records:

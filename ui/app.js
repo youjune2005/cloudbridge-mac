@@ -96,7 +96,7 @@ function appendLogLine(container, msg) {
   else if (msg.includes("🛡️")) line.classList.add("shield");
   else if (msg.includes("⚠️")) line.classList.add("warn");
   else if (msg.includes("✨")) line.classList.add("fix");
-  else if (msg.includes("🔒") || msg.includes("🧹") || msg.includes("🔍")) line.classList.add("gate");
+  else if (msg.includes("🔒") || msg.includes("🧹") || msg.includes("🔍") || msg.includes("🧠")) line.classList.add("gate");
   line.textContent = msg;
   container.appendChild(line);
   container.scrollTop = container.scrollHeight;
@@ -320,16 +320,52 @@ class CloudPaneController {
         nameCell.appendChild(fixTag);
       }
 
+      if (entry.is_dir) {
+        const openBtn = createEl("button", "dir-open-btn", "열기 ›");
+        openBtn.type = "button";
+        openBtn.title = "폴더 열기 (또는 폴더 행 더블클릭)";
+        openBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.navigateTo(entry.rel_path);
+        });
+        openBtn.addEventListener("dblclick", (ev) => ev.stopPropagation());
+        nameCell.appendChild(openBtn);
+      }
+
       const sizeSpan = createEl("span", "entry-size", entry.is_dir ? "-" : formatBytes(entry.size));
+      if (entry.is_dir) {
+        sizeSpan.title = "폴더 총 용량은 API 속도·할당량 보호를 위해 목록에서 생략됩니다.";
+      }
       const safeKind = ALLOWED_STATUS_KINDS.has(entry.status_kind) ? entry.status_kind : "api";
       const statusSpan = createEl("span", `status-pill ${safeKind}`, entry.status_label);
 
       row.append(cbLabel, nameCell, sizeSpan, statusSpan);
 
-      cb.addEventListener("click", (ev) => {
+      // 체크박스 영역은 행 클릭/더블클릭으로 전파되지 않도록 차단해 토글·다중선택이 정확히 동작하게 처리
+      let cbShiftHeld = false;
+      cbLabel.addEventListener("pointerdown", (ev) => {
+        cbShiftHeld = ev.shiftKey;
+      });
+      cbLabel.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        if (cb.checked) this.selectedPaths.add(entry.rel_path);
-        else this.selectedPaths.delete(entry.rel_path);
+      });
+      cbLabel.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+      });
+      cb.addEventListener("change", () => {
+        if (cbShiftHeld && this.lastClickedIdx !== null) {
+          const [start, end] = [Math.min(this.lastClickedIdx, idx), Math.max(this.lastClickedIdx, idx)];
+          for (let i = start; i <= end; i++) {
+            const rel = this.filteredEntries[i].rel_path;
+            if (cb.checked) this.selectedPaths.add(rel);
+            else this.selectedPaths.delete(rel);
+          }
+        } else if (cb.checked) {
+          this.selectedPaths.add(entry.rel_path);
+        } else {
+          this.selectedPaths.delete(entry.rel_path);
+        }
+        cbShiftHeld = false;
         this.lastClickedIdx = idx;
         this.syncRowSelectionUI();
       });
@@ -351,7 +387,8 @@ class CloudPaneController {
         this.syncRowSelectionUI();
       });
 
-      row.addEventListener("dblclick", () => {
+      row.addEventListener("dblclick", (ev) => {
+        if (ev.target && ev.target.closest(".cb-wrap")) return;
         if (entry.is_dir) {
           this.navigateTo(entry.rel_path);
         }
@@ -398,13 +435,16 @@ class CloudPaneController {
     const selected = this.getSelectedItems();
     if (selected.length === 0) {
       this.selectedInfoEl.textContent = "선택 없음";
-      return;
+    } else {
+      const bytes = selected.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
+      const hasDir = selected.some((it) => it.is_dir);
+      this.selectedInfoEl.textContent = hasDir
+        ? `${selected.length}개 선택`
+        : `${selected.length}개 (${formatBytes(bytes)})`;
     }
-    const bytes = selected.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
-    const hasDir = selected.some((it) => it.is_dir);
-    this.selectedInfoEl.textContent = hasDir
-      ? `${selected.length}개 선택`
-      : `${selected.length}개 (${formatBytes(bytes)})`;
+    if (typeof scheduleAdaptiveGuardPreview === "function") {
+      scheduleAdaptiveGuardPreview();
+    }
   }
 
   getSelectedItems() {
@@ -440,6 +480,76 @@ let wizardRemotes = new Set();
 let icloudContinueState = null;
 let lastTransferReport = null;
 let reportFilter = "all";
+let guardPreviewTimer = null;
+
+function renderAdaptiveGuardPlan(plan) {
+  if (!plan) return;
+  const batchEl = document.getElementById("ag-batch");
+  const resEl = document.getElementById("ag-reserve");
+  const speedEl = document.getElementById("ag-speed");
+  const pillEl = document.getElementById("auto-guard-pill");
+  if (!batchEl || !resEl) return;
+
+  const batchGb = plan.batch_limit_bytes / GB;
+  const reserveGb = plan.reserve_bytes / GB;
+  const freeGb = plan.free_bytes / GB;
+  const totalGb = plan.total_bytes / GB;
+  const availGb = plan.avail_buffer_bytes / GB;
+  const speedMb = plan.speed_bps / (1024 * 1024);
+
+  batchEl.textContent = plan.batch_limit_bytes > 0 ? `${batchGb.toFixed(batchGb < 1 ? 2 : 1)} GB` : "부족";
+  resEl.textContent = `${reserveGb.toFixed(1)} GB`;
+
+  if (plan.speed_measured) {
+    speedEl.textContent = `${speedMb.toFixed(1)} MB/s`;
+    speedEl.classList.remove("hidden");
+  } else {
+    speedEl.classList.add("hidden");
+  }
+
+  const speedNote = plan.speed_measured
+    ? `실측 속도(EWMA): ${speedMb.toFixed(1)} MB/s`
+    : `초기 탐색 기준: ${speedMb.toFixed(0)} MB/s (전송 시작 후 실측 자동 보정)`;
+  pillEl.title =
+    `적응형 Disk Guard 자동 산출\n` +
+    `• Mac SSD: 여유 ${freeGb.toFixed(1)} GB / 전체 ${totalGb.toFixed(0)} GB\n` +
+    `• 동적 최소 여유선: ${reserveGb.toFixed(1)} GB (실효 버퍼 ${availGb.toFixed(1)} GB, ×${plan.disk_multiplier})\n` +
+    `• ${speedNote}\n` +
+    `• 최적 배치 한도: ${batchGb.toFixed(2)} GB (최대 ${plan.max_files_per_batch}개 파일/배치)`;
+}
+
+async function refreshAdaptiveGuardPreview() {
+  if (isTransferring) return;
+  try {
+    const lSel = leftPane.getSelectedItems();
+    const rSel = rightPane.getSelectedItems();
+    const chosen = lSel.length > 0 ? lSel : rSel;
+    const remainingBytes = chosen.reduce((sum, it) => sum + (it.is_dir ? 0 : it.size), 0);
+    const remainingFiles = chosen.length;
+    const bothBridge = Boolean(
+      leftPane.currentEndpoint &&
+        rightPane.currentEndpoint &&
+        leftPane.currentEndpoint.is_local_bridge &&
+        rightPane.currentEndpoint.is_local_bridge
+    );
+    const plan = await invoke("get_adaptive_guard_preview", {
+      remainingBytes,
+      remainingFiles,
+      diskMultiplier: bothBridge ? 2 : 1,
+    });
+    renderAdaptiveGuardPlan(plan);
+  } catch (_) {
+    // 무시
+  }
+}
+
+function scheduleAdaptiveGuardPreview() {
+  if (guardPreviewTimer) clearTimeout(guardPreviewTimer);
+  guardPreviewTimer = setTimeout(() => {
+    guardPreviewTimer = null;
+    refreshAdaptiveGuardPreview();
+  }, 80);
+}
 
 const STAGE_ORDER = ["copy", "verify", "sync_gate", "commit"];
 
@@ -628,6 +738,7 @@ async function reloadAllEndpoints(preferInitial = false) {
       leftPane.reloadEndpoints(endpoints, preferInitial ? "gdrive" : null),
       rightPane.reloadEndpoints(endpoints, preferInitial ? "onedrive" : null),
     ]);
+    await refreshAdaptiveGuardPreview();
   } catch (e) {
     showToast(`드라이브 목록 조회 오류: ${e}`, "err");
   }
@@ -642,12 +753,13 @@ async function startTransfer(srcPane, dstPane, moveMode) {
   if (!srcPane.currentEndpoint || !dstPane.currentEndpoint) return;
 
   const guard = {
-    reserve_gb: Number(document.getElementById("input-reserve").value) || 15.0,
-    batch_gb: Number(document.getElementById("input-batch").value) || 4.0,
+    reserve_gb: 0.0,
+    batch_gb: 0.0,
     force_evict_after_read: document.getElementById("chk-force-evict").checked,
     auto_fallback_mode_a: document.getElementById("chk-fallback").checked,
     fix_korean_filenames: document.getElementById("chk-fix-korean").checked,
     verify_before_delete: document.getElementById("chk-verify-move").checked,
+    auto_tune: true,
   };
 
   setTransferBusy(true);
@@ -1067,6 +1179,10 @@ async function setupListeners() {
     if (stage) updateStageStepper(stage);
   });
 
+  await listen("disk-guard-plan", (ev) => {
+    if (ev.payload) renderAdaptiveGuardPlan(ev.payload);
+  });
+
   await listen("transfer-finished", async (ev) => {
     const { ok, message, report } = ev.payload;
     setTransferBusy(false);
@@ -1093,6 +1209,7 @@ async function setupListeners() {
     const { free_bytes, transferring, speed, current_name, percentage } = ev.payload;
     if (free_bytes > 0) {
       ssdFreeText.textContent = `${(free_bytes / GB).toFixed(1)} GB`;
+      if (!transferring) scheduleAdaptiveGuardPreview();
     }
     if (transferring && current_name) {
       statusText.textContent = `${current_name} (${percentage}%) · ${formatBytes(speed)}/s`;

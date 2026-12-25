@@ -58,9 +58,15 @@ def discover_local_bridges() -> dict[str, list[LocalBridgeInfo]]:
     return found
 
 
-def get_free_disk_bytes(path: Optional[Path] = None) -> int:
+def get_disk_space_bytes(path: Optional[Path] = None) -> tuple[int, int]:
+    """(free_bytes, total_bytes) 튜플을 반환합니다."""
     target = path if (path and path.exists()) else Path.home()
-    return shutil.disk_usage(target).free
+    usage = shutil.disk_usage(target)
+    return usage.free, usage.total
+
+
+def get_free_disk_bytes(path: Optional[Path] = None) -> int:
+    return get_disk_space_bytes(path)[0]
 
 
 def _to_nsurl(path: Path) -> NSURL:

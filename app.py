@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -31,11 +30,13 @@ import macos_bridge
 from rclone_client import RcloneClient
 from setup_wizard import SetupWizardDialog
 from transfer_engine import (
+    AdaptiveDiskGuardPlan,
     CloudEndpoint,
     DiskGuardConfig,
     TransferEngine,
     TransferItem,
     TransferReport,
+    compute_adaptive_plan,
 )
 
 REMOTE_MAP = {
@@ -147,6 +148,7 @@ class TransferWorker(QThread):
     log_signal = Signal(str)
     progress_signal = Signal(int, int, str)
     stage_signal = Signal(str, str)
+    plan_signal = Signal(object)
     finished_signal = Signal(bool, str, object)
 
     def __init__(
@@ -158,6 +160,7 @@ class TransferWorker(QThread):
         dst_dir: str,
         move: bool,
         guard: DiskGuardConfig,
+        initial_speed_bps: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.engine = TransferEngine(
@@ -165,6 +168,8 @@ class TransferWorker(QThread):
             log_cb=self.log_signal.emit,
             progress_cb=self.progress_signal.emit,
             stage_cb=self.stage_signal.emit,
+            plan_cb=self.plan_signal.emit,
+            initial_speed_bps=initial_speed_bps,
         )
         self.args = (src, dst, items, dst_dir, move, guard)
 
@@ -352,6 +357,7 @@ class MainWindow(QMainWindow):
         self.rclone = rclone
         self.worker: Optional[TransferWorker] = None
         self.last_report: Optional[TransferReport] = None
+        self.ewma_speed_bps: Optional[float] = None
 
         self.setWindowTitle("CloudBridge Mac — GDrive · OneDrive · iCloud (API + Local Bridge)")
         self.resize(1240, 780)
@@ -411,17 +417,15 @@ class MainWindow(QMainWindow):
         guard_row.addWidget(self.chk_verify_move)
 
         guard_row.addSpacing(12)
-        guard_row.addWidget(QLabel("배치(GB):"))
-        self.spin_batch = QDoubleSpinBox()
-        self.spin_batch.setRange(0.5, 100.0)
-        self.spin_batch.setValue(4.0)
-        guard_row.addWidget(self.spin_batch)
-
-        guard_row.addWidget(QLabel("SSD 최소 여유(GB):"))
-        self.spin_reserve = QDoubleSpinBox()
-        self.spin_reserve.setRange(2.0, 200.0)
-        self.spin_reserve.setValue(15.0)
-        guard_row.addWidget(self.spin_reserve)
+        self.auto_guard_label = QLabel("✨ 자동 최적화 계산 중...")
+        self.auto_guard_label.setStyleSheet(
+            "padding: 3px 10px; border-radius: 10px; background: #eff8ff; color: #1d4ed8; font-weight: bold;"
+        )
+        self.auto_guard_label.setToolTip(
+            "Mac SSD 여유·전체 용량, 실측 인터넷 속도(EWMA), 전송 파일 규모를 수식으로 실시간 계산해 "
+            "배치 크기와 SSD 최소 여유를 자동 최적화합니다."
+        )
+        guard_row.addWidget(self.auto_guard_label)
 
         guard_row.addStretch()
         self.disk_label = QLabel()
@@ -564,8 +568,29 @@ class MainWindow(QMainWindow):
         self.right_pane.reload_endpoints()
 
     def update_disk_label(self) -> None:
-        free_gb = macos_bridge.get_free_disk_bytes() / (1024 ** 3)
+        free_bytes, total_bytes = macos_bridge.get_disk_space_bytes()
+        free_gb = free_bytes / (1024 ** 3)
         self.disk_label.setText(f"Mac SSD 여유: <b>{free_gb:.1f} GB</b>")
+        if not self.worker or not self.worker.isRunning():
+            plan = compute_adaptive_plan(
+                free_bytes=free_bytes,
+                total_bytes=total_bytes,
+                measured_speed_bps=self.ewma_speed_bps,
+                remaining_bytes=0,
+                remaining_files=0,
+                disk_multiplier=1,
+            )
+            self.on_disk_guard_plan(plan)
+
+    def on_disk_guard_plan(self, plan: AdaptiveDiskGuardPlan) -> None:
+        batch_gb = plan.batch_limit_bytes / (1024 ** 3)
+        res_gb = plan.reserve_bytes / (1024 ** 3)
+        speed_txt = (
+            f" · {plan.speed_bps / (1024 ** 2):.1f} MB/s" if plan.speed_measured else ""
+        )
+        self.auto_guard_label.setText(
+            f"✨ 자동 최적화 · 배치 {batch_gb:.2f} GB · 최소여유 {res_gb:.1f} GB{speed_txt}"
+        )
 
     def append_log(self, msg: str) -> None:
         self.log_box.appendPlainText(msg)
@@ -587,12 +612,11 @@ class MainWindow(QMainWindow):
             return
 
         guard = DiskGuardConfig(
-            reserve_gb=self.spin_reserve.value(),
-            batch_gb=self.spin_batch.value(),
             force_evict_after_read=self.chk_force_evict.isChecked(),
             auto_fallback_mode_a=self.chk_fallback.isChecked(),
             fix_korean_filenames=self.chk_fix_korean.isChecked(),
             verify_before_delete=self.chk_verify_move.isChecked(),
+            auto_tune=True,
         )
 
         self.set_busy(True)
@@ -606,10 +630,12 @@ class MainWindow(QMainWindow):
             dst_dir=dst_pane.current_path,
             move=move,
             guard=guard,
+            initial_speed_bps=self.ewma_speed_bps,
         )
         self.worker.log_signal.connect(self.append_log)
         self.worker.progress_signal.connect(self.on_progress)
         self.worker.stage_signal.connect(self.on_stage)
+        self.worker.plan_signal.connect(self.on_disk_guard_plan)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
 
@@ -641,6 +667,8 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"[{done}/{total}] {msg}")
 
     def on_finished(self, ok: bool, msg: str, report: Optional[TransferReport]) -> None:
+        if self.worker and self.worker.engine.ewma_speed_bps:
+            self.ewma_speed_bps = self.worker.engine.ewma_speed_bps
         self.set_busy(False)
         self.append_log(msg)
         self.status_label.setText("완료" if ok else "중단됨")

@@ -26,9 +26,9 @@
 - **하이브리드 전송 모드 (Mode A + Mode B)**
   - **Mode A (Rclone API):** 로컬 SSD 공간을 쓰지 않고 클라우드 간 직접 전송 (`gdrive:`, `onedrive:`, `iclouddrive:`)
   - **Mode B (macOS 로컬 브리지):** `~/Library/CloudStorage/*`(OneDrive·Google Drive) 및 `~/Library/Mobile Documents/com~apple~CloudDocs`(iCloud Drive) 자동 감지·연동
-- **Disk Guard 배치 스케줄러 & Mode A 자동 우회**
-  - 실시간 Mac SSD 여유 공간을 감시해 `SSD 최소 여유` 이하로 내려가지 않도록 배치 크기를 동적 분할
-  - 단일 파일이 SSD 안전 버퍼를 초과할 때 Mode A API 리모트가 존재하면 자동으로 직접 전송으로 우회
+- **적응형 Disk Guard 자동 최적화 & Mode A 자동 우회**
+  - 수동 입력 없이 **Mac SSD 여유/전체 용량 · 실측 인터넷 속도(EWMA) · 전송 파일 규모**를 수식으로 실시간 계산해 최적 배치 크기와 동적 SSD 최소 여유선(절대 하한 `4 GB` ~ `30 GB`)을 매 배치마다 자동 산출
+  - 단일 파일이 실효 SSD 안전 버퍼를 초과할 때 Mode A API 리모트가 존재하면 자동으로 직접 전송으로 우회
 - **Zero-Hydration 로컬 여부 판별**
   - `lstat`의 macOS APFS `SF_DATALESS`(`0x40000000`) 플래그와 `NSURLUbiquitousItemDownloadingStatusKey`를 조합해 클라우드 전용 파일을 강제 다운로드(Hydration)하지 않고 상태(`로컬` / `클라우드`) 표시
 - **Sync Gate & 안전한 캐시 비우기(Evict)**

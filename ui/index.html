@@ -32,7 +32,6 @@
         </div>
         <div class="brand-text" data-tauri-drag-region>
           <span class="brand-title">CloudBridge Mac</span>
-          <span class="brand-pill">Rust · Swift</span>
         </div>
       </div>
 
@@ -109,17 +108,13 @@
 
         <div class="guard-divider"></div>
 
-        <label class="num-pill">
-          <span>배치</span>
-          <input type="number" id="input-batch" min="0.5" max="100" step="0.5" value="4.0" />
-          <span class="unit">GB</span>
-        </label>
-
-        <label class="num-pill">
-          <span>SSD 최소 여유</span>
-          <input type="number" id="input-reserve" min="2" max="200" step="1" value="15.0" />
-          <span class="unit">GB</span>
-        </label>
+        <div class="auto-guard-pill" id="auto-guard-pill" title="Mac SSD 여유·전체 용량, 실측 인터넷 속도(EWMA), 전송 파일 규모를 수식으로 실시간 계산해 배치 크기와 SSD 최소 여유를 자동 최적화합니다.">
+          <span class="ag-tag">✨ 자동 최적화</span>
+          <span class="ag-metric">배치 <strong id="ag-batch">-- GB</strong></span>
+          <span class="ag-sep">·</span>
+          <span class="ag-metric">최소여유 <strong id="ag-reserve">-- GB</strong></span>
+          <span class="ag-speed hidden" id="ag-speed"></span>
+        </div>
       </div>
 
       <div class="safety-badge" title="Mode B 쓰기 시 클라우드 서버 업로드 완료 확인 후 Evict·원본 삭제 수행">

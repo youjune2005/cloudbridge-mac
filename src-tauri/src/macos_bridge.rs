@@ -22,9 +22,11 @@ pub struct DiscoverResponse {
     pub icloud: Vec<LocalBridgeInfo>,
 }
 
-#[derive(Debug, Deserialize)]
-struct DiskFreeResponse {
-    free_bytes: u64,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct DiskSpace {
+    pub free_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,17 +131,19 @@ pub async fn discover_local_bridges() -> Result<DiscoverResponse, String> {
     serde_json::from_str(&out).map_err(|e| format!("브리지 탐색 응답 파싱 실패: {e}"))
 }
 
-pub async fn get_free_disk_bytes(path: Option<&str>) -> u64 {
+pub async fn get_disk_space(path: Option<&str>) -> DiskSpace {
     let args: Vec<&str> = match path {
         Some(p) if !p.is_empty() => vec!["disk-free", p],
         _ => vec!["disk-free"],
     };
     match run_bridge(&args, None).await {
-        Ok(out) => serde_json::from_str::<DiskFreeResponse>(&out)
-            .map(|r| r.free_bytes)
-            .unwrap_or(0),
-        Err(_) => 0,
+        Ok(out) => serde_json::from_str::<DiskSpace>(&out).unwrap_or_default(),
+        Err(_) => DiskSpace::default(),
     }
+}
+
+pub async fn get_free_disk_bytes(path: Option<&str>) -> u64 {
+    get_disk_space(path).await.free_bytes
 }
 
 pub async fn is_downloaded_batch(paths: &[String]) -> HashMap<String, bool> {

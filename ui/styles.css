@@ -153,16 +153,6 @@ html, body {
   color: #102a49;
 }
 
-.brand-pill {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: linear-gradient(135deg, #e0f2fe, #dbeafe);
-  color: #1e64c8;
-  border: 1px solid rgba(96, 165, 250, 0.45);
-}
-
 .mode-strip {
   display: flex;
   align-items: center;
@@ -426,34 +416,40 @@ html, body {
   transform: translateX(14px);
 }
 
-.num-pill {
+.auto-guard-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
+  gap: 7px;
+  padding: 4px 11px;
   border-radius: var(--radius-pill);
-  background: rgba(240, 249, 255, 0.9);
-  border: 1px solid rgba(147, 197, 253, 0.55);
-  font-size: 12px;
+  background: linear-gradient(135deg, rgba(240, 249, 255, 0.96), rgba(219, 234, 254, 0.85));
+  border: 1px solid rgba(125, 211, 252, 0.65);
+  font-size: 11.5px;
   color: var(--text-sub);
-}
-
-.num-pill input {
-  width: 52px;
-  border: none;
-  background: transparent;
-  text-align: right;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--blue-700);
-  outline: none;
   font-variant-numeric: tabular-nums;
 }
 
-.num-pill .unit {
-  font-size: 11px;
-  font-weight: 600;
+.ag-tag {
+  font-weight: 700;
+  color: var(--blue-700);
+}
+
+.ag-metric strong {
+  font-weight: 700;
+  color: #102a49;
+}
+
+.ag-sep {
   color: var(--text-muted);
+}
+
+.ag-speed {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(56, 189, 248, 0.18);
+  color: #0369a1;
+  font-weight: 700;
+  font-size: 11px;
 }
 
 .safety-badge {
@@ -706,7 +702,15 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 28px;
+  height: 24px;
+  border-radius: 7px;
   cursor: pointer;
+}
+
+.cb-wrap:hover .cb-box {
+  border-color: var(--blue-500);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.14);
 }
 
 .cb-wrap input {
@@ -714,8 +718,8 @@ html, body {
 }
 
 .cb-box {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   border-radius: 5px;
   border: 1.5px solid #93c5fd;
   background: #ffffff;
@@ -744,6 +748,33 @@ html, body {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.dir-open-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+  border: 1px solid rgba(147, 197, 253, 0.55);
+  background: rgba(240, 249, 255, 0.85);
+  color: var(--blue-600);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.file-row:hover .dir-open-btn,
+.file-row.selected .dir-open-btn,
+.dir-open-btn:focus {
+  opacity: 1;
+}
+
+.dir-open-btn:hover {
+  background: var(--sky-100);
+  border-color: var(--blue-500);
+  color: var(--blue-700);
 }
 
 .entry-ico {

@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::process::Command;
-use transfer::{CloudEndpoint, TransferController, TransferRequest};
+use transfer::{AdaptiveDiskGuardPlan, CloudEndpoint, TransferController, TransferRequest};
 
 struct AppState {
     rclone: RcloneClient,
@@ -296,6 +296,25 @@ async fn list_directory(
 #[tauri::command]
 async fn get_disk_free() -> u64 {
     macos_bridge::get_free_disk_bytes(None).await
+}
+
+#[tauri::command]
+async fn get_adaptive_guard_preview(
+    remaining_bytes: Option<u64>,
+    remaining_files: Option<usize>,
+    disk_multiplier: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<AdaptiveDiskGuardPlan, String> {
+    let space = macos_bridge::get_disk_space(None).await;
+    let ewma = state.transfer.get_ewma_speed().await;
+    Ok(transfer::compute_adaptive_plan(
+        space.free_bytes,
+        space.total_bytes,
+        ewma,
+        remaining_bytes.unwrap_or(0),
+        remaining_files.unwrap_or(0),
+        disk_multiplier.unwrap_or(1),
+    ))
 }
 
 #[tauri::command]
@@ -590,6 +609,9 @@ pub fn run() {
                     if is_transferring {
                         if let Ok(st) = rclone_bg.stats().await {
                             speed = st.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as u64;
+                            if speed >= 512 * 1024 {
+                                let _ = transfer_bg.record_throughput(speed, 1.0).await;
+                            }
                             if let Some(first) = st
                                 .get("transferring")
                                 .and_then(|v| v.as_array())
@@ -638,6 +660,7 @@ pub fn run() {
             get_endpoints,
             list_directory,
             get_disk_free,
+            get_adaptive_guard_preview,
             open_in_finder,
             open_icloud_settings,
             open_external_url,

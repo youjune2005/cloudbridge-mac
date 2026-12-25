@@ -7,12 +7,27 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MB: f64 = 1024.0 * 1024.0;
 const MAX_VERIFY_RETRIES: usize = 2;
+
+// 적응형 Disk Guard 제어 상수
+const HARD_MIN_RESERVE_GB: f64 = 4.0;
+const BASE_RESERVE_RATIO: f64 = 0.04;
+const BASE_RESERVE_MIN_GB: f64 = 10.0;
+const BASE_RESERVE_MAX_GB: f64 = 30.0;
+const TIGHT_DISK_RESERVE_RATIO: f64 = 0.65;
+const DISK_BATCH_FRACTION: f64 = 0.25;
+const TARGET_CYCLE_SECS: f64 = 60.0;
+const WARMUP_SPEED_BPS: f64 = 20.0 * MB; // 실측 전 초기 탐색 속도 (20 MB/s ≈ 160 Mbps)
+const EWMA_ALPHA: f64 = 0.4;
+const MIN_BATCH_GB: f64 = 0.25;
+const MAX_BATCH_GB: f64 = 16.0;
+const MAX_FILES_PER_BRIDGE_BATCH: usize = 150;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudEndpoint {
@@ -37,9 +52,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_reserve_gb() -> f64 {
+    15.0
+}
+
+fn default_batch_gb() -> f64 {
+    4.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskGuardConfig {
+    #[serde(default = "default_reserve_gb")]
     pub reserve_gb: f64,
+    #[serde(default = "default_batch_gb")]
     pub batch_gb: f64,
     pub force_evict_after_read: bool,
     pub auto_fallback_mode_a: bool,
@@ -47,6 +72,117 @@ pub struct DiskGuardConfig {
     pub fix_korean_filenames: bool,
     #[serde(default = "default_true")]
     pub verify_before_delete: bool,
+    #[serde(default = "default_true")]
+    pub auto_tune: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveDiskGuardPlan {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub reserve_bytes: u64,
+    pub avail_buffer_bytes: u64,
+    pub batch_limit_bytes: u64,
+    pub max_files_per_batch: usize,
+    pub speed_bps: f64,
+    pub speed_measured: bool,
+    pub disk_multiplier: u64,
+    pub remaining_bytes: u64,
+    pub remaining_files: usize,
+}
+
+/// 실시간 EWMA(지수이동평균) 네트워크 처리량 갱신기 (작은 노이즈 파일 왜곡 방지)
+pub fn update_ewma_speed(prev_bps: Option<f64>, bytes: u64, elapsed_secs: f64) -> Option<f64> {
+    if bytes < (MB as u64) || elapsed_secs < 0.25 {
+        return prev_bps;
+    }
+    let sample = (bytes as f64 / elapsed_secs).clamp(0.5 * MB, 2000.0 * MB);
+    let next = match prev_bps {
+        Some(prev) if prev > 0.0 => EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * prev,
+        _ => sample,
+    };
+    Some(next)
+}
+
+/// Mac SSD 여유/전체 용량 + 실측 인터넷 속도(EWMA) + 전송 파일 규모를 수식으로 종합해
+/// 최적의 SSD 최소 여유(reserve)와 배치 크기(batch)를 자동 산출합니다.
+pub fn compute_adaptive_plan(
+    free_bytes: u64,
+    total_bytes: u64,
+    measured_speed_bps: Option<f64>,
+    remaining_bytes: u64,
+    remaining_files: usize,
+    disk_multiplier: u64,
+) -> AdaptiveDiskGuardPlan {
+    let mult = disk_multiplier.max(1);
+    let free_f = free_bytes as f64;
+    let total_f = if total_bytes > 0 {
+        total_bytes as f64
+    } else {
+        free_f.max(256.0 * GB)
+    };
+
+    // 1) 동적 SSD 최소 여유선 R(F, T):
+    //    - 기본 목표: 전체 SSD의 4% (10~30 GB 클램프)
+    //    - 여유 부족 시: 현재 여유의 65%와 절대 하한 4 GB 중 큰 값으로 탄력 조정해 작은 디스크에서도 전송 가능하게 유지
+    let r_base = (total_f * BASE_RESERVE_RATIO).clamp(BASE_RESERVE_MIN_GB * GB, BASE_RESERVE_MAX_GB * GB);
+    let r_tight = (free_f * TIGHT_DISK_RESERVE_RATIO).max(HARD_MIN_RESERVE_GB * GB);
+    let reserve_bytes = r_base.min(r_tight).round().max(0.0) as u64;
+
+    // 2) 실효 가용 SSD 버퍼 A = max(0, F - R) / M
+    let avail_buffer_bytes = free_bytes.saturating_sub(reserve_bytes) / mult;
+    let avail_f = avail_buffer_bytes as f64;
+
+    // 3) 디스크 안전 상한 B_disk = 0.25 * A (배치 중 macOS 스왑/동시 쓰기 대비)
+    let b_disk = avail_f * DISK_BATCH_FRACTION;
+
+    // 4) 인터넷 속도 기반 60초 Sync Gate 순환 주기 배치 B_net = clamp(v * 60s, 0.25 GB, 16 GB)
+    let (speed_bps, speed_measured) = match measured_speed_bps {
+        Some(v) if v >= 0.25 * MB => (v, true),
+        _ => (WARMUP_SPEED_BPS, false),
+    };
+    let b_net = (speed_bps * TARGET_CYCLE_SECS).clamp(MIN_BATCH_GB * GB, MAX_BATCH_GB * GB);
+
+    // 5) 전송 파일 규모/평균 크기 보정
+    let avg_file = if remaining_files > 0 {
+        remaining_bytes as f64 / remaining_files as f64
+    } else {
+        0.0
+    };
+    let target_with_avg = b_net.max((avg_file * 2.0).min(b_disk));
+    let mut b_opt = b_disk.min(target_with_avg);
+
+    // 남은 전체 작업이 한 번의 안전한 사이클 안에 들어오면 불필요하게 쪼개지 않고 단일 배치 처리
+    if remaining_bytes > 0 {
+        let rem_f = remaining_bytes as f64;
+        let single_shot_cap = b_disk.min(b_net * 1.5).min(MAX_BATCH_GB * GB);
+        if rem_f <= single_shot_cap {
+            b_opt = rem_f;
+        }
+    }
+
+    // 6) 최종 안전 클램프
+    let batch_limit_bytes = if avail_buffer_bytes == 0 {
+        0
+    } else {
+        let lo = (MIN_BATCH_GB * GB).min(avail_f);
+        let hi = (MAX_BATCH_GB * GB).min(avail_f);
+        b_opt.clamp(lo, hi).round() as u64
+    };
+
+    AdaptiveDiskGuardPlan {
+        free_bytes,
+        total_bytes: if total_bytes > 0 { total_bytes } else { total_f as u64 },
+        reserve_bytes,
+        avail_buffer_bytes,
+        batch_limit_bytes,
+        max_files_per_batch: MAX_FILES_PER_BRIDGE_BATCH,
+        speed_bps,
+        speed_measured,
+        disk_multiplier: mult,
+        remaining_bytes,
+        remaining_files,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +305,7 @@ pub struct TransferController {
     pub running: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
     pub active_job_id: Arc<Mutex<Option<i64>>>,
+    pub ewma_speed_bps: Arc<Mutex<Option<f64>>>,
 }
 
 impl TransferController {
@@ -177,7 +314,19 @@ impl TransferController {
             running: Arc::new(AtomicBool::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_job_id: Arc::new(Mutex::new(None)),
+            ewma_speed_bps: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn get_ewma_speed(&self) -> Option<f64> {
+        *self.ewma_speed_bps.lock().await
+    }
+
+    pub async fn record_throughput(&self, bytes: u64, elapsed_secs: f64) -> Option<f64> {
+        let mut guard = self.ewma_speed_bps.lock().await;
+        let next = update_ewma_speed(*guard, bytes, elapsed_secs);
+        *guard = next;
+        next
     }
 
     pub async fn cancel(&self, rclone: &RcloneClient) {
@@ -212,6 +361,10 @@ fn emit_stage(app: &AppHandle, stage: &str, detail: impl Into<String>) {
             detail: detail.into(),
         },
     );
+}
+
+fn emit_disk_guard_plan(app: &AppHandle, plan: &AdaptiveDiskGuardPlan) {
+    let _ = app.emit("disk-guard-plan", plan.clone());
 }
 
 fn short_hash(hash: &str) -> String {
@@ -499,25 +652,62 @@ async fn expand_items(
 
 async fn make_next_batch(
     app: &AppHandle,
+    ctrl: &TransferController,
     queue: &mut VecDeque<FileTask>,
     guard: &DiskGuardConfig,
     disk_multiplier: u64,
 ) -> (Vec<FileTask>, Option<FileTask>) {
-    let free_bytes = macos_bridge::get_free_disk_bytes(None).await;
-    let reserve_bytes = (guard.reserve_gb.max(0.0) * GB) as u64;
-    let avail_buffer = free_bytes.saturating_sub(reserve_bytes) / disk_multiplier.max(1);
-    let batch_cap = (guard.batch_gb.max(0.1) * GB) as u64;
-    let batch_limit = batch_cap.min(avail_buffer);
+    let space = macos_bridge::get_disk_space(None).await;
+    let remaining_bytes: u64 = queue.iter().map(|t| t.size).sum();
+    let remaining_files = queue.len();
 
-    emit_log(
-        app,
-        format!(
-            "💾 SSD 여유: {:.2} GB | 실효 배치 한도(x{}): {:.2} GB",
-            free_bytes as f64 / GB,
+    let (avail_buffer, batch_limit, max_files) = if guard.auto_tune {
+        let ewma = ctrl.get_ewma_speed().await;
+        let plan = compute_adaptive_plan(
+            space.free_bytes,
+            space.total_bytes,
+            ewma,
+            remaining_bytes,
+            remaining_files,
             disk_multiplier,
-            batch_limit as f64 / GB
-        ),
-    );
+        );
+        emit_disk_guard_plan(app, &plan);
+        let speed_tag = if plan.speed_measured {
+            format!("실측 {:.1} MB/s", plan.speed_bps / MB)
+        } else {
+            format!("초기 탐색 {:.0} MB/s", plan.speed_bps / MB)
+        };
+        emit_log(
+            app,
+            format!(
+                "🧠 [자동 Disk Guard] SSD {:.1}/{:.0} GB · {} · 잔여 {:.2} GB ({}개, ×{}) → 최적 배치 {:.2} GB | 최소여유 {:.1} GB",
+                plan.free_bytes as f64 / GB,
+                plan.total_bytes as f64 / GB,
+                speed_tag,
+                plan.remaining_bytes as f64 / GB,
+                plan.remaining_files,
+                plan.disk_multiplier,
+                plan.batch_limit_bytes as f64 / GB,
+                plan.reserve_bytes as f64 / GB
+            ),
+        );
+        (plan.avail_buffer_bytes, plan.batch_limit_bytes, plan.max_files_per_batch)
+    } else {
+        let reserve_bytes = (guard.reserve_gb.max(0.0) * GB) as u64;
+        let avail_buffer = space.free_bytes.saturating_sub(reserve_bytes) / disk_multiplier.max(1);
+        let batch_cap = (guard.batch_gb.max(0.1) * GB) as u64;
+        let batch_limit = batch_cap.min(avail_buffer);
+        emit_log(
+            app,
+            format!(
+                "💾 SSD 여유: {:.2} GB | 실효 배치 한도(×{}): {:.2} GB",
+                space.free_bytes as f64 / GB,
+                disk_multiplier,
+                batch_limit as f64 / GB
+            ),
+        );
+        (avail_buffer, batch_limit, MAX_FILES_PER_BRIDGE_BATCH)
+    };
 
     let Some(first) = queue.front() else {
         return (Vec::new(), None);
@@ -530,14 +720,14 @@ async fn make_next_batch(
     let mut batch = Vec::new();
     let mut acc: u64 = 0;
     while let Some(nxt) = queue.front() {
-        if !batch.is_empty() && acc.saturating_add(nxt.size) > batch_limit {
+        if !batch.is_empty() && (acc.saturating_add(nxt.size) > batch_limit || batch.len() >= max_files) {
             break;
         }
         if let Some(task) = queue.pop_front() {
             acc = acc.saturating_add(task.size);
             batch.push(task);
         }
-        if acc >= batch_limit {
+        if acc >= batch_limit || batch.len() >= max_files {
             break;
         }
     }
@@ -702,10 +892,14 @@ async fn run_verified_direct_move(
             .ok()
             .flatten();
 
+        let copy_started = Instant::now();
         let jobid = rclone
             .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
             .await?;
         wait_job(rclone, ctrl, jobid).await?;
+        let _ = ctrl
+            .record_throughput(task.size, copy_started.elapsed().as_secs_f64())
+            .await;
         copied_tasks.push((task, src_stat));
     }
     emit_log(app, format!("  ✓ 1단계 복사 완료 ({total}/{total}개)"));
@@ -1070,7 +1264,7 @@ async fn run_bridged(
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
 
-        let (batch, oversized) = make_next_batch(app, &mut queue, &req.guard, disk_multiplier).await;
+        let (batch, oversized) = make_next_batch(app, ctrl, &mut queue, &req.guard, disk_multiplier).await;
 
         if let Some(ov) = oversized {
             let fb_src = resolve_fallback_fs(&req.src, &remotes, &req.guard);
@@ -1224,6 +1418,8 @@ async fn run_bridged(
                 .local_root
                 .as_deref()
                 .ok_or_else(|| "출발지 로컬 브리지 경로가 없습니다.".to_string())?;
+            let batch_copy_started = Instant::now();
+            let mut batch_transferred_bytes: u64 = 0;
 
             for task in batch {
                 let src_local = security::resolve_safe_local_path(src_root, &task.src_rel, false)?;
@@ -1239,10 +1435,15 @@ async fn run_bridged(
 
                 if verify_move {
                     // 1) 복사 전용 실행 (이 과정에서 dataless 파일이 자연스럽게 로컬에 Hydrate됨)
+                    let file_t0 = Instant::now();
                     let jobid = rclone
                         .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
                         .await?;
                     wait_job(rclone, ctrl, jobid).await?;
+                    batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
+                    let _ = ctrl
+                        .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
+                        .await;
 
                     // 2) Evict 전에 로컬 SSD에서 직접 해시 계산 + 원격 서버 stat 해시 대조 (재다운로드 0!)
                     emit_stage(app, "verify", format!("로컬↔원격 해시 검증 중: {fname}"));
@@ -1334,6 +1535,7 @@ async fn run_bridged(
                         });
                     }
                 } else {
+                    let file_t0 = Instant::now();
                     let jobid = if req.move_mode {
                         rclone
                             .move_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
@@ -1344,6 +1546,10 @@ async fn run_bridged(
                             .await?
                     };
                     wait_job(rclone, ctrl, jobid).await?;
+                    batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
+                    let _ = ctrl
+                        .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
+                        .await;
 
                     if !req.move_mode && (!was_local || req.guard.force_evict_after_read) {
                         try_evict(app, &src_local, &req.src.provider).await;
@@ -1364,6 +1570,9 @@ async fn run_bridged(
                 done += 1;
                 emit_progress(app, done, total, format!("완료: {fname}"));
             }
+            let _ = ctrl
+                .record_throughput(batch_transferred_bytes, batch_copy_started.elapsed().as_secs_f64())
+                .await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
@@ -1377,6 +1586,8 @@ async fn run_bridged(
 
         let mut written_records: Vec<(FileTask, std::path::PathBuf, Option<VerifyOutcome>)> =
             Vec::new();
+        let case2_copy_started = Instant::now();
+        let mut case2_transferred_bytes: u64 = 0;
 
         for task in batch {
             let src_local = if req.src.is_local_bridge {
@@ -1416,10 +1627,15 @@ async fn run_bridged(
 
             emit_stage(app, "copy", format!("로컬 브리지 수신 중: {dst_name}"));
             emit_progress(app, done, total, format!("로컬 브리지 수신 중: {dst_name}"));
+            let file_t0 = Instant::now();
             let jobid = rclone
                 .copy_file(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel)
                 .await?;
             wait_job(rclone, ctrl, jobid).await?;
+            case2_transferred_bytes = case2_transferred_bytes.saturating_add(task.size);
+            let _ = ctrl
+                .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
+                .await;
 
             // 로컬 브리지 쓰기 직후(Sync Gate 전!) 로컬 SSD에서 해시·크기 즉시 대조
             let local_verify = if verify_move {
@@ -1470,6 +1686,10 @@ async fn run_bridged(
 
             written_records.push((task, dst_local, local_verify));
         }
+
+        let _ = ctrl
+            .record_throughput(case2_transferred_bytes, case2_copy_started.elapsed().as_secs_f64())
+            .await;
 
         emit_stage(
             app,
@@ -1935,5 +2155,53 @@ mod tests {
         assert_eq!(negotiate_common_hash(&local, &gdrive).as_deref(), Some("sha256"));
         assert_eq!(negotiate_common_hash(&local, &onedrive_biz).as_deref(), Some("quickxor"));
         assert_eq!(negotiate_common_hash(&gdrive, &onedrive_biz), None);
+    }
+
+    #[test]
+    fn test_adaptive_disk_guard_scales_with_ssd_speed_and_workload() {
+        let g = GB as u64;
+        let m = MB as u64;
+
+        // 1) 512GB Mac, 120GB 여유, 40 MB/s Wi-Fi, 18GB 대용량 영상 6개(평균 3GB), M=1
+        let p1 = compute_adaptive_plan(120 * g, 512 * g, Some(40.0 * m as f64), 18 * g, 6, 1);
+        assert!(p1.reserve_bytes >= 20 * g && p1.reserve_bytes <= 21 * g);
+        assert!(p1.batch_limit_bytes >= 5 * g && p1.batch_limit_bytes <= 7 * g);
+        assert!(p1.speed_measured);
+
+        // 2) 느린 카페 Wi-Fi (5 MB/s), 사진 2000장 (10GB), M=1 -> 약 300MB 배치
+        let p2 = compute_adaptive_plan(120 * g, 512 * g, Some(5.0 * m as f64), 10 * g, 2000, 1);
+        assert!(p2.batch_limit_bytes >= 280 * m && p2.batch_limit_bytes <= 330 * m);
+        assert_eq!(p2.max_files_per_batch, 150);
+
+        // 3) 여유 빡빡한 256GB Mac (12GB 여유), Mode B <-> Mode B (M=2)
+        //    기존 고정 15GB였다면 0GB 버퍼로 실패했지만, 탄력 여유(7.8GB)로 안전하게 동작!
+        let p3 = compute_adaptive_plan(12 * g, 256 * g, Some(30.0 * m as f64), 8 * g, 20, 2);
+        assert!(p3.reserve_bytes >= 7 * g && p3.reserve_bytes <= 8 * g);
+        assert!(p3.avail_buffer_bytes >= 2 * g);
+        assert!(p3.batch_limit_bytes >= 450 * m && p3.batch_limit_bytes <= 650 * m);
+
+        // 4) 위험 수준 디스크 (3.2GB 여유) -> 절대 하한 4GB 보호로 로컬 브리지 차단 (avail=0)
+        let p4 = compute_adaptive_plan((3.2 * GB) as u64, 256 * g, Some(50.0 * m as f64), 2 * g, 5, 1);
+        assert_eq!(p4.reserve_bytes, 4 * g);
+        assert_eq!(p4.avail_buffer_bytes, 0);
+        assert_eq!(p4.batch_limit_bytes, 0);
+
+        // 5) 넉넉한 1TB Mac (400GB 여유), 빠른 회선(150 MB/s), 2.5GB 소규모 작업 -> 단일 배치 단축
+        let p5 = compute_adaptive_plan(400 * g, 1024 * g, Some(150.0 * m as f64), (2.5 * GB) as u64, 10, 1);
+        assert_eq!(p5.reserve_bytes, 30 * g);
+        assert_eq!(p5.batch_limit_bytes, (2.5 * GB) as u64);
+    }
+
+    #[test]
+    fn test_ewma_speed_updates_and_filters_tiny_noise() {
+        let m = MB as u64;
+        // 1MB 미만 노이즈 무시
+        assert_eq!(update_ewma_speed(None, 50_000, 0.5), None);
+        // 첫 정상 샘플: 50 MB / 1.0s = 50 MB/s
+        let v1 = update_ewma_speed(None, 50 * m, 1.0).unwrap();
+        assert!((v1 - 50.0 * MB).abs() < 10.0);
+        // 두 번째 샘플: 100 MB/s -> 0.4*100 + 0.6*50 = 70 MB/s
+        let v2 = update_ewma_speed(Some(v1), 100 * m, 1.0).unwrap();
+        assert!((v2 - 70.0 * MB).abs() < 10.0);
     }
 }
