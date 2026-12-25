@@ -314,19 +314,72 @@ pub fn is_same_destination(src_fs: &str, src_rel: &str, dst_fs: &str, dst_rel: &
         && src_rel.trim_matches('/') == dst_rel.trim_matches('/')
 }
 
-/// S-01: 로그 출력에서 실수로 노출될 수 있는 비밀 값 패턴 마스킹
+/// S-10: 허용된 충돌 정책 화이트리스트 검증
+pub fn validate_conflict_policy(policy: &str) -> Result<&'static str, String> {
+    match policy {
+        "skip" => Ok("skip"),
+        "overwrite" => Ok("overwrite"),
+        "rename" => Ok("rename"),
+        _ => Err("허용되지 않은 충돌 처리 정책입니다.".to_string()),
+    }
+}
+
+/// S-01 & S-10: 로그/오류 출력에서 노출될 수 있는 비밀 값 패턴(CLI/환경변수/JSON/Bearer 토큰 전부)을 모두 마스킹
 pub fn redact_secret_line(line: &str) -> String {
     let mut out = line.to_string();
-    for key in ["password=", "client_secret=", "--rc-pass "] {
-        if let Some(pos) = out.find(key) {
-            let val_start = pos + key.len();
+
+    // 1) key=value 또는 --flag value 패턴 (모든 출현 마스킹)
+    for key in [
+        "password=",
+        "client_secret=",
+        "RCLONE_RC_PASS=",
+        "--rc-pass ",
+        "Authorization: Bearer ",
+        "Bearer ",
+    ] {
+        let mut search_from = 0;
+        while let Some(rel_pos) = out[search_from..].find(key) {
+            let val_start = search_from + rel_pos + key.len();
             let val_end = out[val_start..]
-                .find(char::is_whitespace)
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == '}')
                 .map(|o| val_start + o)
                 .unwrap_or(out.len());
             out.replace_range(val_start..val_end, "[REDACTED]");
+            search_from = val_start + "[REDACTED]".len();
         }
     }
+
+    // 2) JSON 키 ("password":"...", "client_secret":"...", "access_token":"...", "refresh_token":"...", "token":"...")
+    for json_key in [
+        "\"password\"",
+        "\"client_secret\"",
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "\"token\"",
+    ] {
+        let mut search_from = 0;
+        while let Some(rel_pos) = out[search_from..].find(json_key) {
+            let after_key = search_from + rel_pos + json_key.len();
+            let rest = &out[after_key..];
+            let Some(colon_off) = rest.find(':') else {
+                break;
+            };
+            let after_colon = &rest[colon_off + 1..];
+            let trimmed_ws = after_colon.len() - after_colon.trim_start().len();
+            let val_quote_idx = after_key + colon_off + 1 + trimmed_ws;
+            if out[val_quote_idx..].starts_with('"') {
+                let val_start = val_quote_idx + 1;
+                if let Some(end_off) = out[val_start..].find('"') {
+                    let val_end = val_start + end_off;
+                    out.replace_range(val_start..val_end, "[REDACTED]");
+                    search_from = val_start + "[REDACTED]".len() + 1;
+                    continue;
+                }
+            }
+            search_from = after_key;
+        }
+    }
+
     out
 }
 
@@ -432,11 +485,31 @@ mod tests {
 
     #[test]
     fn test_s01_redact_secrets_in_logs() {
-        let raw = "cmd failed: password=mySuperSecret123 client_secret=abc_xyz";
+        let raw = "cmd failed: password=mySuperSecret123 client_secret=abc_xyz password=secondPw";
         let clean = redact_secret_line(raw);
         assert!(!clean.contains("mySuperSecret123"));
         assert!(!clean.contains("abc_xyz"));
+        assert!(!clean.contains("secondPw"));
         assert!(clean.contains("[REDACTED]"));
+
+        let json_raw = r#"{"access_token": "ya29.secret_tok", "refresh_token":"1//ref_tok", "client_secret":"GOCSPX-fake"}"#;
+        let json_masked = redact_secret_line(json_raw);
+        assert!(!json_masked.contains("ya29.secret_tok"));
+        assert!(!json_masked.contains("1//ref_tok"));
+        assert!(!json_masked.contains("GOCSPX-fake"));
+
+        let bearer_raw = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret";
+        let bearer_masked = redact_secret_line(bearer_raw);
+        assert!(!bearer_masked.contains("eyJhbGciOiJIUzI1NiJ9"));
+    }
+
+    #[test]
+    fn test_s10_conflict_policy_allowlist() {
+        assert_eq!(validate_conflict_policy("skip").unwrap(), "skip");
+        assert_eq!(validate_conflict_policy("overwrite").unwrap(), "overwrite");
+        assert_eq!(validate_conflict_policy("rename").unwrap(), "rename");
+        assert!(validate_conflict_policy("delete_all").is_err());
+        assert!(validate_conflict_policy("'; DROP TABLE users; --").is_err());
     }
 
     #[test]

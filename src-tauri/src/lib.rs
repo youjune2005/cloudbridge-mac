@@ -226,6 +226,13 @@ async fn list_directory(
     };
     validate_ipc_endpoints(&state.rclone, &[(&req_ep, false)]).await?;
 
+    // S-08: 로컬 브리지 탐색 시 임의 심볼릭 링크를 통한 브리지 외부 탈출 차단 (iCloud Desktop/Documents 예외만 허용)
+    if is_local_bridge {
+        if let Some(root) = local_root.as_deref() {
+            let _ = security::resolve_safe_local_path(root, &clean_remote, true)?;
+        }
+    }
+
     // 항목 7: iCloud Drive 루트의 공식 Desktop/Documents 심볼릭 링크 진입 시 전역 -L 없이 안전하게 해석
     let (eff_fs, eff_remote) =
         security::resolve_bridge_rclone_target(&fs, is_local_bridge, &clean_remote);
@@ -446,12 +453,23 @@ async fn start_transfer(
         return Err("전송할 파일 또는 폴더를 먼저 선택해 주세요.".to_string());
     }
 
-    // S-02 & S-07: 출발지/도착지 엔드포인트, 경로 순회, 동일 경로 자기 덮어쓰기 검증
+    // S-02, S-07, S-10: 출발지/도착지 엔드포인트, 충돌 정책, 경로 순회, 동일 경로 자기 덮어쓰기 검증
     validate_ipc_endpoints(&state.rclone, &[(&req.src, true), (&req.dst, true)]).await?;
+    let _ = security::validate_conflict_policy(&req.conflict_policy)?;
     let clean_dst_dir = security::validate_rel_path(&req.dst_dir, true)?;
+    if req.dst.is_local_bridge {
+        if let Some(root) = req.dst.local_root.as_deref() {
+            let _ = security::resolve_safe_local_path(root, &clean_dst_dir, true)?;
+        }
+    }
     for item in &req.items {
         security::validate_single_name(&item.name)?;
         let clean_src_rel = security::validate_rel_path(&item.rel_path, false)?;
+        if req.src.is_local_bridge {
+            if let Some(root) = req.src.local_root.as_deref() {
+                let _ = security::resolve_safe_local_path(root, &clean_src_rel, false)?;
+            }
+        }
         let candidate_dst = if clean_dst_dir.is_empty() {
             item.name.clone()
         } else {
@@ -529,6 +547,12 @@ async fn check_transfer_conflicts(
 ) -> Result<TransferPreflightResult, String> {
     validate_ipc_endpoints(&state.rclone, &[(&src, true), (&dst, true)]).await?;
     let clean_dst_dir = security::validate_rel_path(&dst_dir, true)?;
+    // S-08: 사전 충돌 점검 시에도 로컬 브리지 심볼릭 링크 탈출 차단
+    if dst.is_local_bridge {
+        if let Some(root) = dst.local_root.as_deref() {
+            let _ = security::resolve_safe_local_path(root, &clean_dst_dir, true)?;
+        }
+    }
     let (eff_dst_fs, eff_dst_dir) =
         security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean_dst_dir);
 
@@ -586,6 +610,14 @@ async fn check_transfer_conflicts(
             if scanned_dirs < 5 {
                 scanned_dirs += 1;
                 if let Ok(clean_rel) = security::validate_rel_path(&item.rel_path, false) {
+                    if src.is_local_bridge {
+                        if let Some(root) = src.local_root.as_deref() {
+                            if security::resolve_safe_local_path(root, &clean_rel, false).is_err() {
+                                dir_scan_complete = false;
+                                continue;
+                            }
+                        }
+                    }
                     let (eff_src_fs, eff_src_rel) = security::resolve_bridge_rclone_target(
                         &src.fs,
                         src.is_local_bridge,
@@ -725,12 +757,25 @@ async fn cleanup_cancelled_dst_files(
     state: State<'_, AppState>,
 ) -> Result<CancelCleanupResult, String> {
     validate_ipc_endpoints(&state.rclone, &[(&dst, true)]).await?;
+    // S-09: WebView가 전달한 경로가 실제로 직전 취소된 전송에서 백엔드가 새로 만든 파일인지 서버 측 화이트리스트로 검증
+    let authorized_paths = state
+        .transfer
+        .authorize_cancelled_cleanup(&dst.fs, &rel_paths)
+        .await?;
 
     let mut deleted = 0_usize;
     let mut clean_paths: Vec<String> = Vec::new();
     let mut parent_dirs: HashSet<String> = HashSet::new();
-    for raw in &rel_paths {
-        let clean = security::validate_rel_path(raw, false)?;
+    for clean in &authorized_paths {
+        if dst.is_local_bridge && (clean == "Desktop" || clean == "Documents") {
+            continue;
+        }
+        // S-08: 로컬 브리지 심볼릭 링크 탈출 차단
+        if dst.is_local_bridge {
+            if let Some(root) = dst.local_root.as_deref() {
+                let _ = security::resolve_safe_local_path(root, clean, false)?;
+            }
+        }
         let mut cursor = clean.as_str();
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             if !parent.is_empty()
@@ -741,12 +786,12 @@ async fn cleanup_cancelled_dst_files(
             cursor = parent;
         }
         let (eff_fs, eff_rel) =
-            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean);
+            security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, clean);
         // 사용자가 명시적으로 취소된 도착지 파일 삭제를 요청한 경우이므로 Evict가 아니라 파일 삭제 API 호출
         if state.rclone.delete_file(&eff_fs, &eff_rel).await.is_ok() {
             deleted += 1;
         }
-        clean_paths.push(clean);
+        clean_paths.push(clean.clone());
     }
 
     let mut dirs_sorted: Vec<String> = parent_dirs.into_iter().collect();
@@ -950,6 +995,12 @@ async fn calculate_selection_size(
 
     for item in items {
         let clean_rel = security::validate_rel_path(&item.rel_path, false)?;
+        // S-08: 용량 계산 재귀 스캔에서도 로컬 브리지 심볼릭 링크 탈출 차단
+        if ep.is_local_bridge {
+            if let Some(root) = ep.local_root.as_deref() {
+                let _ = security::resolve_safe_local_path(root, &clean_rel, false)?;
+            }
+        }
         if !item.is_dir {
             total_bytes = total_bytes.saturating_add(item.size);
             file_count += 1;

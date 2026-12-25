@@ -401,12 +401,16 @@ pub struct VerifyOutcome {
     pub reason: String,
 }
 
+type CancelledDstAllowlist = Option<(String, HashSet<String>)>;
+
 #[derive(Clone)]
 pub struct TransferController {
     pub running: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
     pub active_job_id: Arc<Mutex<Option<i64>>>,
     pub ewma_speed_bps: Arc<Mutex<Option<f64>>>,
+    /// S-09: 직전 취소된 전송에서 실제 새로 생성된 도착지 (dst_fs, rel_path 집합) 서버 측 화이트리스트
+    pub last_cancelled_dst: Arc<Mutex<CancelledDstAllowlist>>,
 }
 
 impl TransferController {
@@ -416,7 +420,47 @@ impl TransferController {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_job_id: Arc::new(Mutex::new(None)),
             ewma_speed_bps: Arc::new(Mutex::new(None)),
+            last_cancelled_dst: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn clear_cancelled_dst(&self) {
+        *self.last_cancelled_dst.lock().await = None;
+    }
+
+    pub async fn record_cancelled_dst(&self, dst_fs: String, paths: HashSet<String>) {
+        if paths.is_empty() {
+            *self.last_cancelled_dst.lock().await = None;
+        } else {
+            *self.last_cancelled_dst.lock().await = Some((dst_fs, paths));
+        }
+    }
+
+    /// S-09: WebView가 요청한 잔여 정리 경로가 실제로 직전 취소된 전송에서 백엔드가 생성한 경로인지 검증하고 소비
+    pub async fn authorize_cancelled_cleanup(
+        &self,
+        dst_fs: &str,
+        requested: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut guard = self.last_cancelled_dst.lock().await;
+        let Some((recorded_fs, recorded_paths)) = guard.as_ref() else {
+            return Err("정리할 수 있는 취소된 전송 기록이 없습니다.".to_string());
+        };
+        if recorded_fs != dst_fs {
+            return Err("취소된 전송의 도착 드라이브와 일치하지 않습니다.".to_string());
+        }
+        let mut authorized = Vec::with_capacity(requested.len());
+        for raw in requested {
+            let clean = security::validate_rel_path(raw, false)?;
+            if !recorded_paths.contains(&clean) {
+                return Err(format!(
+                    "직전 취소된 전송에서 생성된 파일이 아니므로 삭제할 수 없습니다: {clean}"
+                ));
+            }
+            authorized.push(clean);
+        }
+        *guard = None;
+        Ok(authorized)
     }
 
     pub async fn get_ewma_speed(&self) -> Option<f64> {
@@ -2705,6 +2749,7 @@ pub async fn execute_transfer(
     req: TransferRequest,
 ) {
     ctrl.cancel_flag.store(false, Ordering::Relaxed);
+    ctrl.clear_cancelled_dst().await;
     let op_name = if req.move_mode { "이동" } else { "복사" };
     let same_fs = req.src.fs.trim_end_matches('/') == req.dst.fs.trim_end_matches('/');
     let verified_move = req.move_mode && req.guard.verify_before_delete && !same_fs;
@@ -2901,6 +2946,22 @@ pub async fn execute_transfer(
             } else {
                 msg
             };
+            let new_dst_records: Vec<CreatedDstRecord> = if is_cancel {
+                created_dsts
+                    .into_iter()
+                    .filter(|c| !c.existed_before)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if is_cancel && !new_dst_records.is_empty() {
+                let allowed_set: HashSet<String> = new_dst_records
+                    .iter()
+                    .map(|c| c.rel_path.clone())
+                    .collect();
+                ctrl.record_cancelled_dst(req.dst.fs.clone(), allowed_set)
+                    .await;
+            }
             let _ = app.emit(
                 "transfer-finished",
                 TransferFinishedEvent {
@@ -2919,14 +2980,7 @@ pub async fn execute_transfer(
                         None
                     },
                     dst_endpoint: Some(req.dst),
-                    created_dst_paths: if is_cancel {
-                        created_dsts
-                            .into_iter()
-                            .filter(|c| !c.existed_before)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
+                    created_dst_paths: new_dst_records,
                 },
             );
         }
@@ -3138,5 +3192,41 @@ mod tests {
         assert_eq!(format_bytes_human(1024), "1.0 KB");
         assert_eq!(format_bytes_human(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes_human((1.5 * GB) as u64), "1.5 GB");
+    }
+
+    #[tokio::test]
+    async fn test_s09_cancelled_cleanup_requires_server_allowlist() {
+        let ctrl = TransferController::new();
+        // 기록 없이 임의 경로 삭제 시도 차단
+        assert!(ctrl
+            .authorize_cancelled_cleanup("gdrive:", &["important/file.pdf".into()])
+            .await
+            .is_err());
+
+        // 취소 기록 등록 후, 허용된 경로만 1회 승인
+        let mut set = HashSet::new();
+        set.insert("tmp/partial.bin".to_string());
+        ctrl.record_cancelled_dst("gdrive:".into(), set).await;
+
+        // 다른 드라이브나 미등록 경로 거부
+        assert!(ctrl
+            .authorize_cancelled_cleanup("onedrive:", &["tmp/partial.bin".into()])
+            .await
+            .is_err());
+        assert!(ctrl
+            .authorize_cancelled_cleanup("gdrive:", &["other/secret.pdf".into()])
+            .await
+            .is_err());
+
+        // 정확한 경로는 1회 승인되고 즉시 소비되어 재사용(replay) 불가
+        let ok = ctrl
+            .authorize_cancelled_cleanup("gdrive:", &["tmp/partial.bin".into()])
+            .await
+            .unwrap();
+        assert_eq!(ok, vec!["tmp/partial.bin".to_string()]);
+        assert!(ctrl
+            .authorize_cancelled_cleanup("gdrive:", &["tmp/partial.bin".into()])
+            .await
+            .is_err());
     }
 }

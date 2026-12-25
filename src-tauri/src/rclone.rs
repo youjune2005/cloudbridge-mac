@@ -1,3 +1,4 @@
+use crate::security;
 use rand::distributions::Alphanumeric;
 use rand::{thread_rng, Rng};
 use serde_json::{json, Value};
@@ -99,7 +100,9 @@ impl RcloneInner {
         let user = format!("cb_{}", random_token(8).to_lowercase());
         let password = random_token(22);
         let base_url = format!("http://127.0.0.1:{port}");
+        // S-12: 로컬 루프백(127.0.0.1) rclone JSON-RPC 통신이 시스템 HTTP_PROXY/ALL_PROXY로 유출되지 않도록 프록시 완전 차단
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("HTTP 클라이언트 초기화 실패: {e}"))?;
@@ -246,7 +249,10 @@ impl RcloneClient {
                 .ok()
                 .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
                 .unwrap_or(text);
-            return Err(format!("Rclone API 오류 ({endpoint}): {err_msg}"));
+            return Err(format!(
+                "Rclone API 오류 ({endpoint}): {}",
+                security::redact_secret_line(&err_msg)
+            ));
         }
 
         if text.trim().is_empty() {

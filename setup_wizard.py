@@ -1,3 +1,4 @@
+import html
 import json
 import re
 import subprocess
@@ -29,6 +30,27 @@ import macos_bridge
 from rclone_client import RcloneClient
 
 AUTH_URL_RE = re.compile(r"https?://\S+")
+SECRET_KV_RE = re.compile(
+    r"(password=|client_secret=|RCLONE_RC_PASS=|--rc-pass\s+|Bearer\s+)[^\s\"',}]+",
+    re.IGNORECASE,
+)
+SECRET_JSON_RE = re.compile(
+    r'("(?:password|client_secret|access_token|refresh_token|token)"\s*:\s*")[^"]+(")',
+    re.IGNORECASE,
+)
+
+
+def _redact_secret_line(line: str) -> str:
+    masked = SECRET_KV_RE.sub(r"\1[REDACTED]", line)
+    return SECRET_JSON_RE.sub(r"\1[REDACTED]\2", masked)
+
+
+def _validate_wizard_input(value: str, field_name: str, disallow_leading_dash: bool) -> str:
+    if any(ch in ("\0", "\r", "\n") or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{field_name}에 허용되지 않은 제어 문자가 포함되어 있습니다.")
+    if disallow_leading_dash and value.lstrip().startswith("-"):
+        raise ValueError(f"{field_name}은 '-'로 시작할 수 없습니다.")
+    return value
 
 
 class RcloneConfigWorker(QThread):
@@ -71,7 +93,7 @@ class RcloneConfigWorker(QThread):
                 line = raw_line.rstrip()
                 if not line:
                     continue
-                self.log_signal.emit(f"  {line}")
+                self.log_signal.emit(f"  {_redact_secret_line(line)}")
                 match = AUTH_URL_RE.search(line)
                 if match and "127.0.0.1:53682" in match.group(0):
                     self.log_signal.emit(
@@ -580,10 +602,10 @@ class SetupWizardDialog(QDialog):
             for col_idx, it in enumerate(items):
                 self.status_table.setItem(row_idx, col_idx, it)
 
-        # 각 탭의 로컬 브리지 안내문 업데이트
+        # 각 탭의 로컬 브리지 안내문 업데이트 (S-11: Qt RichText HTML 인젝션 방지)
         gd_bridges = self._bridges.get("gdrive", [])
         if gd_bridges:
-            names = ", ".join(b.name for b in gd_bridges)
+            names = ", ".join(html.escape(b.name) for b in gd_bridges)
             self.lbl_gdrive_bridge.setText(f"✅ Google Drive 로컬 브리지 감지됨: <b>{names}</b>")
         else:
             self.lbl_gdrive_bridge.setText(
@@ -593,7 +615,10 @@ class SetupWizardDialog(QDialog):
 
         od_bridges = self._bridges.get("onedrive", [])
         if od_bridges:
-            paths_html = "<br>".join(f"• <b>{b.name}</b> (<code>{b.root}</code>)" for b in od_bridges)
+            paths_html = "<br>".join(
+                f"• <b>{html.escape(b.name)}</b> (<code>{html.escape(str(b.root))}</code>)"
+                for b in od_bridges
+            )
             self.lbl_onedrive_bridge.setText(f"✅ OneDrive 로컬 브리지 감지됨:<br>{paths_html}")
         else:
             self.lbl_onedrive_bridge.setText(
@@ -605,11 +630,11 @@ class SetupWizardDialog(QDialog):
         ic_bridges = self._bridges.get("icloud", [])
         if ic_bridges:
             self.lbl_icloud_bridge.setText(
-                f"✅ iCloud Drive 로컬 브리지 감지됨: <code>{ic_bridges[0].root}</code>"
+                f"✅ iCloud Drive 로컬 브리지 감지됨: <code>{html.escape(str(ic_bridges[0].root))}</code>"
             )
         else:
             self.lbl_icloud_bridge.setText(
-                f"⚠️ iCloud Drive 경로(<code>{macos_bridge.ICLOUD_DRIVE_ROOT}</code>)를 찾을 수 없습니다. "
+                f"⚠️ iCloud Drive 경로(<code>{html.escape(str(macos_bridge.ICLOUD_DRIVE_ROOT))}</code>)를 찾을 수 없습니다. "
                 "시스템 설정에서 iCloud Drive 동기화를 활성화한 뒤 <b>[🔄 다시 탐색]</b>을 눌러주세요."
             )
 
@@ -637,8 +662,16 @@ class SetupWizardDialog(QDialog):
     def connect_gdrive(self) -> None:
         if not self._confirm_overwrite("gdrive", "Google Drive"):
             return
-        client_id = self.input_gd_client_id.text().strip()
-        client_secret = self.input_gd_client_secret.text().strip()
+        try:
+            client_id = _validate_wizard_input(
+                self.input_gd_client_id.text().strip(), "Client ID", True
+            )
+            client_secret = _validate_wizard_input(
+                self.input_gd_client_secret.text().strip(), "Client Secret", False
+            )
+        except ValueError as e:
+            QMessageBox.warning(self, "입력 확인", str(e))
+            return
         if bool(client_id) != bool(client_secret):
             QMessageBox.warning(
                 self,
@@ -777,7 +810,7 @@ class SetupWizardDialog(QDialog):
             )
 
     def open_icloud_settings(self) -> None:
-        subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"])
+        subprocess.Popen(["/usr/bin/open", "--", "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"])
 
     def _cleanup_worker(self) -> None:
         worker = self.active_worker

@@ -67,10 +67,12 @@ class RcloneClient:
         self._http = self._create_http_client()
 
     def _create_http_client(self) -> httpx.Client:
+        # S-12: 로컬 루프백(127.0.0.1) 통신이 환경 프록시(HTTP_PROXY 등)로 유출되지 않도록 trust_env=False 적용
         return httpx.Client(
             base_url=self.base_url,
             auth=(self.user, self.password),
             timeout=60.0,
+            trust_env=False,
         )
 
     def start(self) -> None:
@@ -151,6 +153,9 @@ class RcloneClient:
                 err_msg = res.json().get("error", res.text)
             except Exception:
                 err_msg = res.text
+            for pat in ("password=", "client_secret=", "RCLONE_RC_PASS="):
+                if pat in err_msg:
+                    err_msg = err_msg.split(pat, 1)[0] + pat + "[REDACTED]"
             raise RuntimeError(f"Rclone API 오류 ({endpoint}): {err_msg}")
         return res.json() if res.text.strip() else {}
 
