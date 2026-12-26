@@ -815,6 +815,7 @@ const modeEls = {
 
 let isTransferring = false;
 let isPreflighting = false;
+let isCleaningCancelRemnants = false;
 let wizardBusy = false;
 let wizardRemotes = new Set();
 let icloudContinueState = null;
@@ -1535,8 +1536,11 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
     const conflictDetails = (preflight && preflight.conflict_details) || [];
     const conflicts = (preflight && preflight.conflicts) || [];
     const hasDirConflict = conflictDetails.some((c) => c.is_dir || c.existing_is_dir);
+    const hasTypeMismatch = conflictDetails.some((c) => c.is_dir !== c.existing_is_dir);
     const skipRadio = backdrop.querySelector('input[name="tc-policy"][value="skip"]');
+    const overRadio = backdrop.querySelector('input[name="tc-policy"][value="overwrite"]');
     if (skipRadio) skipRadio.checked = true;
+    if (overRadio) overRadio.disabled = hasTypeMismatch;
 
     if (conflicts.length > 0) {
       conflictBoxEl.classList.remove("hidden");
@@ -1560,7 +1564,11 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
       }
       conflictListEl.replaceChildren(frag);
 
-      if (hasDirConflict) {
+      if (hasTypeMismatch) {
+        if (skipLbl) skipLbl.replaceChildren(createEl("strong", "", "건너뛰기"), document.createTextNode(" (기본 · 형식 충돌 항목 건너뛰고 기존 항목 유지)"));
+        if (renameLbl) renameLbl.replaceChildren(createEl("strong", "", "이름 바꿔 저장"), document.createTextNode(" (예: 항목 (1)로 안전하게 분리 저장)"));
+        if (overLbl) overLbl.replaceChildren(createEl("strong", "", "덮어쓰기 (선택 불가)"), document.createTextNode(" — 파일과 폴더가 서로 겹쳐 덮어쓸 수 없습니다"));
+      } else if (hasDirConflict) {
         if (skipLbl) skipLbl.replaceChildren(createEl("strong", "", "건너뛰기"), document.createTextNode(" (기본 · 폴더 내 겹치는 기존 파일은 건너뛰고 새 파일만 추가)"));
         if (renameLbl) renameLbl.replaceChildren(createEl("strong", "", "이름 바꿔 저장"), document.createTextNode(" (예: 폴더 (1)로 별도 저장해 기존 폴더와 분리)"));
         if (overLbl) overLbl.replaceChildren(createEl("strong", "", "덮어쓰기"), document.createTextNode(" (기존 폴더 안 겹치는 파일만 대체 · 기존 고유 파일은 유지)"));
@@ -1600,7 +1608,7 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
 }
 
 async function startTransfer(srcPane, dstPane, moveMode) {
-  if (isTransferring || isPreflighting) return;
+  if (isTransferring || isPreflighting || isCleaningCancelRemnants) return;
   const rawItems = srcPane.getSelectedItems();
   if (rawItems.length === 0) {
     showToast("전송할 파일 또는 폴더를 먼저 선택해 주세요.", "warn");
@@ -2293,7 +2301,7 @@ async function setupListeners() {
   });
 
   await listen("transfer-finished", async (ev) => {
-    const { ok, cancelled, move_mode, result_status, message, report, dst_endpoint, created_dst_paths } = ev.payload;
+    const { ok, cancelled, move_mode, result_status, message, report, dst_endpoint, created_dst_paths, created_dst_dirs } = ev.payload;
     setTransferBusy(false);
     // 취소/오류/완료 로그는 여기서 정확히 1회만 기록 (중복 방지)
     if (cancelled) {
@@ -2356,52 +2364,66 @@ async function setupListeners() {
       }
     }, 4500);
 
-    // UI-6 & BE-5 & P0-1: 취소 시점에 도착지에 새로 쓰인 잔여 파일 정리 여부 확인
-    if (cancelled && dst_endpoint && Array.isArray(created_dst_paths) && created_dst_paths.length > 0) {
-      const names = created_dst_paths.slice(0, 5).map((c) => `• ${c.rel_path}`).join("\n");
-      const more = created_dst_paths.length > 5 ? `\n… 외 ${created_dst_paths.length - 5}개` : "";
-      const note = move_mode
-        ? "출발지 원본 파일은 안전하게 보존되었습니다.\n취소 전 도착지에 이미 복사된 아래 파일만 지울까요?"
-        : "취소 전 도착지에 이미 복사된 아래 파일을 지울까요?";
-      const shouldClean = await showConfirm(
-        "도착지 잔여 파일 정리",
-        `${note}\n\n${names}${more}`,
-        {
-          confirmText: "도착 파일 삭제",
-          cancelText: "남겨 두기",
-          danger: true,
-        }
-      );
-      if (shouldClean) {
-        try {
-          const res = await invoke("cleanup_cancelled_dst_files", {
-            dst: dst_endpoint,
-            relPaths: created_dst_paths.map((c) => c.rel_path),
-          });
-          const deletedCnt = typeof res === "number" ? res : res.deleted || 0;
-          const remaining = Array.isArray(res?.remaining) ? res.remaining : [];
-          const removedDirs = Array.isArray(res?.removed_dirs) ? res.removed_dirs : [];
-          if (removedDirs.length > 0) {
-            appendLogLine(
-              logConsole,
-              `🧹 이번 전송에서 새로 만들어진 빈 도착 폴더 정리: ${removedDirs.join(", ")}`
-            );
+    // UI-6 & BE-5 & P0-1 & R4-BUG-6: 취소 시점에 도착지에 새로 쓰인 잔여 파일 또는 빈 신규 폴더 정리 여부 확인
+    const cleanableFiles = Array.isArray(created_dst_paths) ? created_dst_paths : [];
+    const cleanableDirs = Array.isArray(created_dst_dirs) ? created_dst_dirs : [];
+    if (cancelled && dst_endpoint && (cleanableFiles.length > 0 || cleanableDirs.length > 0)) {
+      isCleaningCancelRemnants = true;
+      try {
+        const previewLines = [
+          ...cleanableFiles.map((c) => `• ${c.rel_path}`),
+          ...cleanableDirs.map((d) => `• 📁 ${d}/ (새 빈 폴더)`),
+        ];
+        const names = previewLines.slice(0, 5).join("\n");
+        const more = previewLines.length > 5 ? `\n… 외 ${previewLines.length - 5}개` : "";
+        const note = move_mode
+          ? "출발지 원본 파일은 안전하게 보존되었습니다.\n취소 전 도착지에 새로 생성된 아래 항목만 지울까요?"
+          : "취소 전 도착지에 새로 생성된 아래 항목을 지울까요?";
+        const shouldClean = await showConfirm(
+          "도착지 잔여 항목 정리",
+          `${note}\n\n${names}${more}`,
+          {
+            confirmText: "도착 항목 삭제",
+            cancelText: "남겨 두기",
+            danger: true,
           }
-          if (remaining.length > 0) {
-            appendLogLine(
-              logConsole,
-              `⚠️ 도착지 잔여 파일 ${deletedCnt}개 삭제됨, ${remaining.length}개는 동기화 지연으로 남아 있습니다: ${remaining.join(", ")}`
-            );
-            showToast(`잔여 파일 ${remaining.length}개가 아직 남아 있습니다. 잠시 후 다시 확인해 주세요.`, "warn");
-          } else {
-            appendLogLine(logConsole, `🧹 취소된 도착지 잔여 파일 ${deletedCnt}개를 완전히 정리했습니다.`);
-            showToast(`도착지 잔여 파일 ${deletedCnt}개를 정리했습니다.`, "ok");
+        );
+        if (shouldClean) {
+          try {
+            const res = await invoke("cleanup_cancelled_dst_files", {
+              dst: dst_endpoint,
+              relPaths: cleanableFiles.map((c) => c.rel_path),
+            });
+            const deletedCnt = typeof res === "number" ? res : res.deleted || 0;
+            const remaining = Array.isArray(res?.remaining) ? res.remaining : [];
+            const removedDirs = Array.isArray(res?.removed_dirs) ? res.removed_dirs : [];
+            if (removedDirs.length > 0) {
+              appendLogLine(
+                logConsole,
+                `🧹 이번 전송에서 새로 만들어진 빈 도착 폴더 정리: ${removedDirs.join(", ")}`
+              );
+            }
+            if (remaining.length > 0) {
+              appendLogLine(
+                logConsole,
+                `⚠️ 도착지 잔여 파일 ${deletedCnt}개 삭제됨, ${remaining.length}개는 동기화 지연으로 남아 있습니다: ${remaining.join(", ")}`
+              );
+              showToast(`잔여 파일 ${remaining.length}개가 아직 남아 있습니다. 잠시 후 다시 확인해 주세요.`, "warn");
+            } else if (deletedCnt > 0 || removedDirs.length > 0) {
+              appendLogLine(
+                logConsole,
+                `🧹 취소된 도착지 잔여 항목 정리 완료 (파일 ${deletedCnt}개, 새 빈 폴더 ${removedDirs.length}개)`
+              );
+              showToast(`도착지 잔여 항목(파일 ${deletedCnt}개, 폴더 ${removedDirs.length}개)을 정리했습니다.`, "ok");
+            }
+            await Promise.all([leftPane.refreshQuiet(), rightPane.refreshQuiet()]);
+          } catch (e) {
+            appendLogLine(logConsole, `⚠️ 도착지 잔여 파일 정리 실패: ${e}`);
+            showToast(`잔여 파일 정리 실패: ${e}`, "err");
           }
-          await Promise.all([leftPane.refreshQuiet(), rightPane.refreshQuiet()]);
-        } catch (e) {
-          appendLogLine(logConsole, `⚠️ 도착지 잔여 파일 정리 실패: ${e}`);
-          showToast(`잔여 파일 정리 실패: ${e}`, "err");
         }
+      } finally {
+        isCleaningCancelRemnants = false;
       }
     }
   });

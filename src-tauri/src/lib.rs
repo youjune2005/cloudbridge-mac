@@ -15,6 +15,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tokio::process::Command;
 use transfer::{AdaptiveDiskGuardPlan, CloudEndpoint, TransferController, TransferItem, TransferRequest};
+use unicode_normalization::UnicodeNormalization;
 
 struct AppState {
     rclone: RcloneClient,
@@ -649,6 +650,30 @@ async fn check_transfer_conflicts(
         .await
         .unwrap_or_default();
 
+    // R3-BUG-5: 도착지가 macOS APFS 로컬 브리지면 NFC + 대소문자 미구분 키로 충돌을 정확히 감지
+    let make_conflict_key = |s: &str| -> String {
+        let fixed = filename_fix::fix_segment(s).fixed;
+        let nfc: String = fixed.nfc().collect();
+        if dst.is_local_bridge {
+            nfc.to_lowercase()
+        } else {
+            nfc
+        }
+    };
+    let make_sub_key = |sub: &str| -> String {
+        let base = if fix_korean_filenames {
+            filename_fix::fix_rel_path(sub).fixed
+        } else {
+            sub.to_string()
+        };
+        let nfc: String = base.nfc().collect();
+        if dst.is_local_bridge {
+            nfc.to_lowercase()
+        } else {
+            nfc
+        }
+    };
+
     // 도착 폴더 내 기존 항목 이름 → (원래 이름, is_dir) 매핑
     let mut existing_by_fixed: HashMap<String, (String, bool)> = HashMap::new();
     let mut existing_by_raw: HashMap<String, bool> = HashMap::new();
@@ -656,8 +681,8 @@ async fn check_transfer_conflicts(
         if let Some(name) = e.get("Name").and_then(|v| v.as_str()) {
             let is_dir = e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
             existing_by_raw.insert(name.to_string(), is_dir);
-            let fixed = filename_fix::fix_segment(name).fixed;
-            existing_by_fixed.insert(fixed, (name.to_string(), is_dir));
+            let key = make_conflict_key(name);
+            existing_by_fixed.insert(key, (name.to_string(), is_dir));
         }
     }
 
@@ -681,7 +706,7 @@ async fn check_transfer_conflicts(
             }
         };
         let target_name = fix.fixed.clone();
-        let target_fixed_key = filename_fix::fix_segment(&target_name).fixed;
+        let target_fixed_key = make_conflict_key(&target_name);
 
         let matched_existing = existing_by_raw
             .get(&target_name)
@@ -736,11 +761,7 @@ async fn check_transfer_conflicts(
                                 {
                                     continue;
                                 }
-                                let key = if fix_korean_filenames {
-                                    filename_fix::fix_rel_path(sub).fixed
-                                } else {
-                                    sub.to_string()
-                                };
+                                let key = make_sub_key(sub);
                                 src_sub_fixed_files.insert(key);
                             }
                             f_cnt += 1;
@@ -790,11 +811,7 @@ async fn check_transfer_conflicts(
                             } else {
                                 trimmed
                             };
-                            let key = if fix_korean_filenames {
-                                filename_fix::fix_rel_path(sub).fixed
-                            } else {
-                                sub.to_string()
-                            };
+                            let key = make_sub_key(sub);
                             if src_sub_fixed_files.contains(&key) {
                                 overlapping_files += 1;
                             }
@@ -937,10 +954,21 @@ async fn cleanup_cancelled_dst_files(
             if eff_dir.is_empty() {
                 continue;
             }
-            // 하위 항목이 0개일 때만 안전하게 제거
+            // 하위 항목이 0개일 때만 안전하게 제거 (R3-BUG-8: 로컬 브리지 File Provider 삭제 전파 지연 시 1회 재시도)
             if let Ok(entries) = state.rclone.list_dir(&eff_fs, &eff_dir, false).await {
-                if entries.is_empty() && state.rclone.rmdirs(&eff_fs, &eff_dir, false).await.is_ok() {
-                    removed_dirs.push(d.clone());
+                if entries.is_empty() {
+                    if state.rclone.rmdirs(&eff_fs, &eff_dir, false).await.is_ok() {
+                        removed_dirs.push(d.clone());
+                    } else if dst.is_local_bridge {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if let Ok(re_entries) = state.rclone.list_dir(&eff_fs, &eff_dir, false).await {
+                            if re_entries.is_empty()
+                                && state.rclone.rmdirs(&eff_fs, &eff_dir, false).await.is_ok()
+                            {
+                                removed_dirs.push(d.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1118,6 +1146,15 @@ async fn calculate_selection_size(
             let entries = state.rclone.list_dir(&eff_fs, &eff_rel, true).await?;
             for e in entries {
                 if !e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if ep.is_local_bridge
+                        && e.get("Path")
+                            .and_then(|v| v.as_str())
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|s| s.to_str())
+                            == Some(".DS_Store")
+                    {
+                        continue;
+                    }
                     let sz = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
                     total_bytes = total_bytes.saturating_add(sz);
                     file_count += 1;

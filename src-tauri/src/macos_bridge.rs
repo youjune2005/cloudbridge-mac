@@ -44,6 +44,8 @@ struct UploadStateResponse {
     upload_error: Option<String>,
     #[serde(default)]
     has_conflicts: Option<bool>,
+    #[serde(default)]
+    is_excluded: Option<bool>,
 }
 
 fn default_neg_one() -> i64 {
@@ -59,6 +61,7 @@ pub struct UploadStateInfo {
     pub is_uploading: Option<bool>,
     pub upload_error: Option<String>,
     pub has_conflicts: Option<bool>,
+    pub is_excluded: Option<bool>,
 }
 
 pub fn format_bytes_human(bytes: u64) -> String {
@@ -86,6 +89,7 @@ impl UploadStateInfo {
             is_uploading: None,
             upload_error: None,
             has_conflicts: None,
+            is_excluded: None,
         }
     }
 
@@ -103,6 +107,9 @@ impl UploadStateInfo {
         if self.state == UploadState::Error {
             if let Some(err) = self.upload_error.as_deref().filter(|s| !s.is_empty()) {
                 return format!("업로드 오류({err}){size_part}");
+            }
+            if self.is_excluded == Some(true) {
+                return format!("클라우드 동기화 제외 항목{size_part}");
             }
             if self.has_conflicts == Some(true) {
                 return format!("동기화 충돌 감지{size_part}");
@@ -283,6 +290,7 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
                     is_uploading: resp.is_uploading,
                     upload_error: resp.upload_error,
                     has_conflicts: resp.has_conflicts,
+                    is_excluded: resp.is_excluded,
                 }
             }
             Err(_) => UploadStateInfo::unsupported(),
@@ -291,10 +299,12 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
     }
 }
 
-/// Sync Gate 대기 (BE-1 & BUG-3):
-/// - `isUploaded == true && size == expected_size` 이면 Uploaded 판정
-/// - 덮어쓰기(`overwrite_settle == true`)인 경우 macOS File Provider가 직전 버전의 오래된 `isUploaded=true`를
-///   초기 수백 ms 동안 유지하는 경합을 막기 위해 초기 안정화 대기(1.2초) 후 연속 2회 Uploaded 확인 시 통과
+/// Sync Gate 대기 (BE-1, BUG-3, R4-BUG-1):
+/// - `isUploaded == true && size == expected_size` 이고 오류·충돌·동기화 제외가 없을 때만 Uploaded 후보로 집계
+/// - **R4-BUG-1 (치명 방어):** macOS OneDrive File Provider는 서버 검증에 실패할 파일(`CON.txt`, `trailing_dot.`,
+///   선행/후행 공백 등)도 초기 1~3.5초 동안 낙관적으로 `isUploaded=true`를 반환했다가 3.5~4초 뒤에
+///   `OneDriveItemError` 또는 `isUploaded=false`로 반전시킴. 따라서 `min_settle_secs` 경과 후
+///   `required_uploaded_streak`회 연속 정상 `Uploaded`를 확인하기 전에는 절대 완료로 판정하지 않음!
 /// - `isUploading == true` (실제 업로드 진행 중)일 때는 파일 크기가 먼저 고정되더라도 성급히 stalled로 끊지 않고 `hard_timeout_secs`까지 대기
 /// - `Pending` 상태(업로드 플래그 꺼짐 + 미완료)가 `stall_secs` 이상 변화 없이 멈춰 있을 때만 Stalled 반환
 /// - 로그는 상태 변경 시 + 20초 간격으로만 남겨 과도한 반복 방지
@@ -302,7 +312,8 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
 pub async fn wait_until_uploaded<F, P>(
     path: &str,
     expected_size: Option<i64>,
-    overwrite_settle: bool,
+    min_settle_secs: f64,
+    required_uploaded_streak: u32,
     cancel_flag: &Arc<AtomicBool>,
     stall_secs: f64,
     hard_timeout_secs: f64,
@@ -318,7 +329,8 @@ where
     let mut last_logged_state: Option<UploadState> = None;
     let mut unsupported_streak = 0_u32;
     let mut uploaded_streak = 0_u32;
-    let required_uploaded_streak: u32 = if overwrite_settle { 2 } else { 1 };
+    let required_streak = required_uploaded_streak.max(1);
+    let settle_secs = min_settle_secs.max(0.0);
     let mut pending_stable_size: Option<i64> = None;
     let mut pending_since = Instant::now();
 
@@ -327,10 +339,12 @@ where
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
 
-    // BUG-3: 기존 동기화 파일을 덮어쓴 직후(0~500ms) iCloud/OneDrive File Provider가
-    // 이전 버전의 isUploaded=true를 그대로 반환하는 경합을 막기 위한 초기 안정화 대기
-    if overwrite_settle {
-        for _ in 0..6 {
+    // BUG-3 & R4-BUG-1: File Provider가 초기 낙관적 isUploaded=true를 반환하는 구간을 안전하게 넘기기 위해
+    // 덮어쓰기/이동 시 최소 1.2초 초기 대기를 수행 (취소 즉시 반응)
+    if settle_secs > 0.0 {
+        let initial_wait_ms = (settle_secs.min(1.2) * 1000.0).round() as u64;
+        let ticks = (initial_wait_ms / 200).max(1);
+        for _ in 0..ticks {
             if cancel_flag.load(Ordering::Relaxed) {
                 return SyncGateResult::Cancelled;
             }
@@ -353,9 +367,14 @@ where
                 return SyncGateResult::Error(info);
             }
             UploadState::Uploaded => {
-                uploaded_streak += 1;
-                if uploaded_streak >= required_uploaded_streak {
-                    return SyncGateResult::Uploaded(info);
+                // R4-BUG-1: min_settle_secs 이전의 낙관적 Uploaded는 카운트하지 않고 안정화 대기
+                if elapsed >= settle_secs {
+                    uploaded_streak += 1;
+                    if uploaded_streak >= required_streak {
+                        return SyncGateResult::Uploaded(info);
+                    }
+                } else {
+                    uploaded_streak = 0;
                 }
             }
             UploadState::Unsupported => {

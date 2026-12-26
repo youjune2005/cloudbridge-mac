@@ -29,6 +29,7 @@ struct UploadStateResponse: Codable {
     let is_uploading: Bool?
     let upload_error: String?
     let has_conflicts: Bool?
+    let is_excluded: Bool?
 }
 
 struct EvictResponse: Codable {
@@ -167,7 +168,8 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
             is_uploaded: nil,
             is_uploading: nil,
             upload_error: nil,
-            has_conflicts: nil
+            has_conflicts: nil,
+            is_excluded: nil
         ))
         return
     }
@@ -179,7 +181,8 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
             .ubiquitousItemIsUploadedKey,
             .ubiquitousItemIsUploadingKey,
             .ubiquitousItemUploadingErrorKey,
-            .ubiquitousItemHasUnresolvedConflictsKey
+            .ubiquitousItemHasUnresolvedConflictsKey,
+            .ubiquitousItemIsExcludedFromSyncKey
         ]
     ) else {
         emitJSON(UploadStateResponse(
@@ -189,7 +192,8 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
             is_uploaded: nil,
             is_uploading: nil,
             upload_error: nil,
-            has_conflicts: nil
+            has_conflicts: nil,
+            is_excluded: nil
         ))
         return
     }
@@ -198,11 +202,12 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
     let isUploading = values.ubiquitousItemIsUploading
     let upErr = values.ubiquitousItemUploadingError?.localizedDescription
     let hasConflicts = values.ubiquitousItemHasUnresolvedConflicts
+    let isExcluded = values.ubiquitousItemIsExcludedFromSync
 
-    // R2-BUG-6: 업로드 오류 또는 미해결 동기화 충돌이 감지되면 즉시 error 반환 (원본 삭제/Evict 차단)
+    // R2-BUG-6 & R4-BUG-1: 업로드 오류, 미해결 동기화 충돌, 또는 동기화 제외 항목이면 즉시 error 반환 (원본 삭제/Evict 차단)
     let sizeMatches = (expectedSize == nil) || (expectedSize! < 0) || (actualSize == expectedSize!)
     let state: String
-    if (upErr != nil && !upErr!.isEmpty) || hasConflicts == true {
+    if (upErr != nil && !upErr!.isEmpty) || hasConflicts == true || isExcluded == true {
         state = "error"
     } else if isUp == true && sizeMatches {
         // 1순위: isUploaded == true이고 크기가 일치하면 지연된 isUploading 플래그만으로 완료를 부정하지 않음
@@ -222,7 +227,8 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
         is_uploaded: isUp,
         is_uploading: isUploading,
         upload_error: upErr,
-        has_conflicts: hasConflicts
+        has_conflicts: hasConflicts,
+        is_excluded: isExcluded
     ))
 }
 
