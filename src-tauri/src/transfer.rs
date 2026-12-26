@@ -7,15 +7,69 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use unicode_normalization::UnicodeNormalization;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MB: f64 = 1024.0 * 1024.0;
 const MAX_VERIFY_RETRIES: usize = 2;
+const CANCELLED_ERR_MSG: &str = "사용자가 전송을 취소했습니다.";
+
+static DELAYED_WATCHER_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn delayed_watcher_semaphore() -> Arc<Semaphore> {
+    DELAYED_WATCHER_SEM
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone()
+}
+
+/// R5-BUG-1 (C-1): macOS APFS 로컬 브리지뿐 아니라 OneDrive·iCloud Drive Mode A도
+/// 대소문자를 구분하지 않으므로(Report.txt == report.txt), 동일 경로 충돌·중복 분리에 일관 적용합니다.
+pub fn is_case_insensitive_endpoint(ep: &CloudEndpoint) -> bool {
+    ep.is_local_bridge
+        || ep.provider.eq_ignore_ascii_case("onedrive")
+        || ep.provider.eq_ignore_ascii_case("icloud")
+        || ep.fs.eq_ignore_ascii_case("onedrive:")
+        || ep.fs.eq_ignore_ascii_case("iclouddrive:")
+}
+
+/// R5-BUG-10 (M-1): OneDrive 서버가 동기화를 거부하는 대표적 금지 폴더/파일명 판별
+pub fn is_onedrive_invalid_segment(name: &str) -> bool {
+    if name.is_empty() || name.starts_with(' ') || name.ends_with(' ') || name.ends_with('.') {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 // 적응형 Disk Guard 제어 상수
 const HARD_MIN_RESERVE_GB: f64 = 4.0;
@@ -52,6 +106,8 @@ pub struct TransferItem {
     pub rel_path: String,
     pub is_dir: bool,
     pub size: u64,
+    #[serde(default)]
+    pub mod_time: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -247,25 +303,27 @@ pub fn determine_bridge_disk_multiplier(
     }
 }
 
-/// R4-BUG-1: macOS File Provider별 Sync Gate 안정화 대기 및 연속 확인 횟수 산출.
-/// - OneDrive 이동: macOS OneDrive File Provider는 서버 거부 대상(`CON.txt`, `trailing_dot.`, 앞뒤 공백 등)도
-///   초기 1~3.5초 동안 낙관적으로 `isUploaded=true`를 반환했다가 4초 전후에 오류/미완료로 반전하므로
-///   최소 4.5초 안정화 경과 + 연속 2회 정상 확인을 필수로 요구합니다.
-/// - iCloud 등 기타 이동: 덮어쓰기 시 1.5초 안정화 + 연속 2회 정상 확인.
-/// - 복사 모드: 덮어쓰기 시 1.2초 + 연속 2회, 신규 파일은 즉시 확인(빠른 UX 유지).
+/// R4-BUG-1 & R5-BUG-2 (C-2 + 실전 프로브 1 확인): macOS File Provider별 Sync Gate 안정화 대기 및 연속 확인 횟수.
+/// - 실전 프로브 1 확인: 동일 크기 덮어쓰기 직후 iCloud(t=0.02s)와 OneDrive(t=0.32s) 모두 일시적으로
+///   기존 버전의 stale `isUploaded=true`를 반환했다가 곧바로 `isUploading=true`로 반전됨.
+/// - OneDrive 이동: 4.5초 안정화 + 연속 2회 확인 (서버 거부 반전 + 덮어쓰기 플래시 모두 차단).
+/// - 기타 Mode B 이동 덮어쓰기: 3.0초 안정화 + 연속 2회 확인, 신규 파일 이동: 1.5초 + 연속 2회 확인.
+/// - 복사 모드: 덮어쓰기 2.5초 + 연속 2회, OneDrive 신규 1.5초 + 연속 2회, 기타 신규 0.5초 + 1회.
 pub fn sync_gate_settle_policy(move_mode: bool, existed_before: bool, provider: &str) -> (f64, u32) {
     if move_mode {
         if provider == "onedrive" {
             (4.5, 2)
         } else if existed_before {
-            (1.5, 2)
+            (3.0, 2)
         } else {
-            (0.0, 2)
+            (1.5, 2)
         }
     } else if existed_before {
-        (1.2, 2)
+        (2.5, 2)
+    } else if provider == "onedrive" {
+        (1.5, 2)
     } else {
-        (0.0, 1)
+        (0.5, 1)
     }
 }
 
@@ -378,6 +436,7 @@ pub struct TransferReport {
     pub size_verified_count: usize,
     pub cloud_confirmed_count: usize,
     pub cloud_delayed_count: usize,
+    pub cloud_error_count: usize,
     pub skipped_count: usize,
     pub deleted_count: usize,
     pub protected_count: usize,
@@ -410,6 +469,7 @@ impl TransferReport {
             size_verified_count: 0,
             cloud_confirmed_count: 0,
             cloud_delayed_count: 0,
+            cloud_error_count: 0,
             skipped_count: 0,
             deleted_count: 0,
             protected_count: 0,
@@ -424,20 +484,17 @@ impl TransferReport {
     }
 
     fn push(&mut self, rec: VerificationItemRecord) {
-        // B4: 빈 폴더 작업은 total_dirs에만 집계하고, 파일 수 및 파일 검증 카운트(verified/hash/size)에 섞지 않음
+        // B4 & R5-BUG-10 (M-4): 빈 폴더 작업은 total_dirs / dir_completed_count / dir_deleted_count에만 집계해
+        // 파일 카운트(total_files / completed_count / deleted_count / verified_count)와 이중 집계를 완전히 차단
         if rec.is_dir {
             self.total_dirs += 1;
             if rec.skipped {
                 self.skipped_count += 1;
             } else {
                 self.dir_completed_count += 1;
-                self.completed_count += 1;
             }
             match rec.source_action.as_str() {
-                "deleted" => {
-                    self.deleted_count += 1;
-                    self.dir_deleted_count += 1;
-                }
+                "deleted" => self.dir_deleted_count += 1,
                 "protected" => self.protected_count += 1,
                 _ => {}
             }
@@ -455,8 +512,11 @@ impl TransferReport {
             if rec.verified {
                 self.completed_count += 1;
             }
-        } else if rec.cloud_sync_state != "delayed" && rec.cloud_sync_state != "unsupported" {
-            // UI-8 & BE-6: 복사 모드에서 반영 지연 항목은 completed_count와 이중 집계하지 않음
+        } else if !matches!(
+            rec.cloud_sync_state.as_str(),
+            "delayed" | "unsupported" | "error"
+        ) {
+            // UI-8, BE-6 & R5-BUG-2: 복사 모드에서 반영 지연/미지원/업로드 오류 항목은 완료와 이중 집계하지 않음
             self.completed_count += 1;
         }
         if rec.verified {
@@ -472,6 +532,7 @@ impl TransferReport {
         match rec.cloud_sync_state.as_str() {
             "confirmed" => self.cloud_confirmed_count += 1,
             "delayed" | "unsupported" => self.cloud_delayed_count += 1,
+            "error" => self.cloud_error_count += 1,
             _ => {}
         }
         if rec.kept_local_after_evict {
@@ -519,7 +580,7 @@ struct DirTask {
     existed_before: bool,
 }
 
-/// BUG-3 & BUG-9: Case 2(Mode B 도착) 쓰기 완료 후 Sync Gate·Evict·원본 보호에 필요한 컨텍스트
+/// BUG-3, BUG-9 & R5-BUG-5: Case 2(Mode B 도착) 쓰기 완료 후 Sync Gate·Evict·원본 보호에 필요한 컨텍스트
 struct WrittenBridgeRecord {
     task: FileTask,
     dst_local: std::path::PathBuf,
@@ -527,6 +588,8 @@ struct WrittenBridgeRecord {
     existed_before: bool,
     src_local: Option<std::path::PathBuf>,
     was_src_local: bool,
+    /// R5-BUG-5: 무결성 검증 비활성 이동에서도 삭제 직전 원본 변경(TOCTOU)을 차단하기 위한 사전 스냅샷
+    pre_copy_src_freshness: Option<(i64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -646,11 +709,12 @@ struct TransferCtx<'a> {
     skipped_stages: &'a [String],
 }
 
-/// 전송 경로의 실제 rclone 대상(fs, is_bridge)
+/// 전송 경로의 실제 rclone 대상(fs, is_bridge, case_insensitive)
 #[derive(Clone, Copy)]
 struct FsRef<'a> {
     fs: &'a str,
     is_local_bridge: bool,
+    case_insensitive: bool,
 }
 
 impl<'a> FsRef<'a> {
@@ -658,6 +722,7 @@ impl<'a> FsRef<'a> {
         Self {
             fs: &ep.fs,
             is_local_bridge: ep.is_local_bridge,
+            case_insensitive: is_case_insensitive_endpoint(ep),
         }
     }
 
@@ -959,14 +1024,16 @@ async fn ep_move_file_and_wait(
     }
 }
 
-/// BUG-2: 출발지·도착지가 논리 경로(NFC/APFS 대소문자 포함) 또는 실제 로컬 inode 기준으로 동일 파일인지 검사
+/// BUG-2 & R5-BUG-1: 출발지·도착지가 논리 경로(NFC/APFS·OneDrive·iCloud 대소문자 포함) 또는 실제 로컬 inode 기준으로 동일 파일인지 검사
 fn assert_not_same_target(
     req: &TransferRequest,
     src_rel: &str,
     dst_rel: &str,
 ) -> Result<(), String> {
     let both_local = req.src.is_local_bridge && req.dst.is_local_bridge;
-    if security::is_same_destination_ex(&req.src.fs, src_rel, &req.dst.fs, dst_rel, both_local) {
+    let same_ci =
+        is_case_insensitive_endpoint(&req.src) && is_case_insensitive_endpoint(&req.dst);
+    if security::is_same_destination_ex(&req.src.fs, src_rel, &req.dst.fs, dst_rel, same_ci) {
         return Err(
             "출발지와 도착지가 동일한 파일입니다. 데이터 보호를 위해 자기 덮어쓰기/삭제를 차단했습니다."
                 .to_string(),
@@ -1008,6 +1075,35 @@ async fn ep_stat_any(
 ) -> Result<Option<FileStat>, String> {
     let (e_fs, e_rel) = ep.resolve(rel);
     rclone.stat_any(&e_fs, &e_rel).await
+}
+
+/// R5-BUG-3 (C-3): `/operations/stat`는 파일이 없을 때 HTTP 200 `{item: null}`(`Ok(None)`)을 반환하므로
+/// `Err`는 항상 실제 API/네트워크/레이트리밋 오류입니다. 절대 `.ok().flatten()`으로 묵살해
+/// '파일 없음'으로 오판(건너뛰기 위반·덮어쓰기·취소 정리 시 기존 파일 삭제)하지 않고,
+/// 일시적 오류에 1회 재시도한 뒤 실패하면 오류를 상위로 전파합니다.
+async fn ep_stat_any_checked(
+    rclone: &RcloneClient,
+    ep: FsRef<'_>,
+    rel: &str,
+) -> Result<Option<FileStat>, String> {
+    match ep_stat_any(rclone, ep, rel).await {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            let low = first_err.to_lowercase();
+            if low.contains("not a directory") || low.contains("enotdir") {
+                return Err(first_err);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            ep_stat_any(rclone, ep, rel)
+                .await
+                .map_err(|e| format!("도착지 존재 여부 조회 실패({rel}): {e}"))
+        }
+    }
+}
+
+fn is_not_a_directory_err(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("not a directory") || low.contains("enotdir")
 }
 
 async fn ep_delete_file(rclone: &RcloneClient, ep: FsRef<'_>, rel: &str) -> Result<(), String> {
@@ -1292,19 +1388,33 @@ pub fn evaluate_stat_pair(
 
 /// 도착지 충돌 정책("skip" | "overwrite" | "rename")을 적용해 실제 쓸 목적지 경로와 기존 존재 여부를 결정합니다.
 /// BUG-6: 도착지에 같은 이름의 폴더가 이미 존재하는 경우, 파일로 덮어쓰기를 시도하지 않고 명확히 차단합니다.
-/// R2-BUG-2: 로컬 브리지(APFS) 도착지에서는 used_dsts를 NFC+대소문자 미구분 키로 관리해 동일 배치 내 덮어쓰기를 방지합니다.
+/// R2-BUG-2 & R5-BUG-1: 로컬 브리지(APFS)뿐 아니라 OneDrive/iCloud Mode A에서도 대소문자 미구분 키를 사용합니다.
+/// R5-BUG-3 (C-3): ep_stat_any 오류를 .ok().flatten()으로 묵살하지 않고 전파해 API 일시 오류로 인한 묵음 덮어쓰기를 차단합니다.
+/// R5-BUG-10 (M-4): reserved_planned 집합을 참조해 '이름 바꿔 저장'이 같은 배치의 후속 정상 파일 슬롯을 빼앗지 않도록 보호합니다.
 async fn resolve_conflict_target(
     rclone: &RcloneClient,
     dst: FsRef<'_>,
     dst_rel: &str,
     policy: &str,
     used_dsts: &mut HashSet<String>,
+    reserved_planned: Option<&HashSet<String>>,
 ) -> Result<Option<(String, bool)>, String> {
-    let dst_key = normalize_dst_key(dst_rel, dst.is_local_bridge);
+    let dst_key = normalize_dst_key(dst_rel, dst.case_insensitive);
     let existing_stat = if used_dsts.contains(&dst_key) {
         None
     } else {
-        ep_stat_any(rclone, dst, dst_rel).await.ok().flatten()
+        match ep_stat_any_checked(rclone, dst, dst_rel).await {
+            Ok(st) => st,
+            Err(e) if is_not_a_directory_err(&e) => {
+                if policy == "skip" {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "도착지 상위 경로에 같은 이름의 파일이 이미 있어 업로드할 수 없습니다: {dst_rel}"
+                ));
+            }
+            Err(e) => return Err(e),
+        }
     };
     let exists = used_dsts.contains(&dst_key) || existing_stat.is_some();
 
@@ -1338,15 +1448,21 @@ async fn resolve_conflict_target(
                     Some(p) => format!("{p}/{new_name}"),
                     None => new_name,
                 };
-                let cand_key = normalize_dst_key(&cand, dst.is_local_bridge);
-                if used_dsts.contains(&cand_key) {
+                let cand_key = normalize_dst_key(&cand, dst.case_insensitive);
+                if used_dsts.contains(&cand_key)
+                    || reserved_planned.is_some_and(|r| r.contains(&cand_key))
+                {
                     continue;
                 }
-                let cand_exists = ep_stat_any(rclone, dst, &cand)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
+                let cand_exists = match ep_stat_any_checked(rclone, dst, &cand).await {
+                    Ok(st) => st.is_some(),
+                    Err(e) if is_not_a_directory_err(&e) => {
+                        return Err(format!(
+                            "도착지 상위 경로에 같은 이름의 파일이 이미 있어 이름을 바꿔 저장할 수 없습니다: {cand}"
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if !cand_exists {
                     used_dsts.insert(cand_key);
                     return Ok(Some((cand, false)));
@@ -1358,9 +1474,24 @@ async fn resolve_conflict_target(
     }
 }
 
-/// B6: 복사·Disk Guard 배치 시작 전에 모든 파일의 도착지 충돌을 선판정합니다.
-/// - 건너뛰기 정책으로 전부 스킵되면 배치/Disk Guard를 시작하지 않고 즉시 완료합니다.
-/// - 일부만 스킵되면 실제 전송 대상 파일만 배치 용량에 포함합니다.
+/// 대소문자 미구분·정규화 충돌 영구 차단 불변식(Hard Invariant Gate):
+/// 전송 실행 직전 active_tasks 전체에서 도착지 정규화 키(NFC + 대소문자 미구분 드라이브 소문자 폴딩)가
+/// 단 1건이라도 중복되면 복사/삭제를 시작하기 전에 즉시 차단합니다.
+fn assert_unique_dst_paths(tasks: &[FileTask], case_insensitive: bool) -> Result<(), String> {
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(tasks.len());
+    for t in tasks {
+        let key = normalize_dst_key(&t.dst_rel, case_insensitive);
+        if let Some(prev) = seen.insert(key, t.dst_rel.as_str()) {
+            return Err(format!(
+                "도착지 경로 충돌 불변식 위반 감지('{prev}' ↔ '{}') — 동명 파일 덮어쓰기/유실 방지를 위해 전송을 안전하게 중단했습니다.",
+                t.dst_rel
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// B6, R5-BUG-1, R5-BUG-3, R5-BUG-10: 복사·Disk Guard 배치 시작 전에 모든 파일의 도착지 충돌을 선판정합니다.
 async fn pre_resolve_file_conflicts(
     ctx: &TransferCtx<'_>,
     dst: FsRef<'_>,
@@ -1371,9 +1502,14 @@ async fn pre_resolve_file_conflicts(
 ) -> Result<Vec<FileTask>, String> {
     let mut active = Vec::with_capacity(tasks.len());
     let mut conflict_used: HashSet<String> = HashSet::new();
+    // M-4 #3: 같은 배치 안의 후속 정상 파일 예정 경로를 미리 예약해 앞선 충돌 파일의 rename이 슬롯을 가로채지 않게 보호
+    let reserved_planned: HashSet<String> = tasks
+        .iter()
+        .map(|t| normalize_dst_key(&t.dst_rel, dst.case_insensitive))
+        .collect();
     for mut task in tasks {
         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
-            return Err("사용자가 전송을 취소했습니다.".to_string());
+            return Err(CANCELLED_ERR_MSG.to_string());
         }
         let Some((resolved_dst, existed_before)) = resolve_conflict_target(
             ctx.rclone,
@@ -1381,6 +1517,7 @@ async fn pre_resolve_file_conflicts(
             &task.dst_rel,
             conflict_policy,
             &mut conflict_used,
+            Some(&reserved_planned),
         )
         .await?
         else {
@@ -1391,6 +1528,8 @@ async fn pre_resolve_file_conflicts(
         task.existed_before = existed_before;
         active.push(task);
     }
+    // 최종 실행 직전 도착지 유일성 불변식 검증 (대소문자 미구분 드라이브 동명 유실 원천 불가능화)
+    assert_unique_dst_paths(&active, dst.case_insensitive)?;
     Ok(active)
 }
 
@@ -1403,7 +1542,22 @@ async fn wait_job(
     let result = loop {
         if ctrl.cancel_flag.load(Ordering::Relaxed) {
             rclone.stop_job(jobid).await;
-            break Err("사용자가 전송을 취소했습니다.".to_string());
+            // R5-BUG-7 (H-3): /job/stop 직후 rclone 고루틴이 파일 핸들을 닫고 .partial을 정리할 때까지 최대 5초 종료 대기
+            for _ in 0..25 {
+                match rclone.job_status(jobid).await {
+                    Ok(st)
+                        if st
+                            .get("finished")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false) =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                    _ => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+            break Err(CANCELLED_ERR_MSG.to_string());
         }
         let status = match rclone.job_status(jobid).await {
             Ok(s) => s,
@@ -1453,8 +1607,39 @@ fn resolve_fallback_fs(
     None
 }
 
-fn resolve_repaired_dst(
-    app: &AppHandle,
+/// R2-BUG-2 & R5-BUG-1: 도착지가 대소문자 미구분(APFS·OneDrive·iCloud)이면 동일 배치 내 충돌을 자동 분리하고,
+/// 자동 생성된 `_fixedN` 이름이 도착지에 이미 무관한 기존 파일로 존재하면 빈 슬롯이 나올 때까지 번호를 증가시켜
+/// `overwrite` 모드에서도 엉뚱한 기존 `_fixed1` 파일을 덮어쓰지 않도록 원천 차단합니다.
+async fn find_free_deduped_dst(
+    rclone: &RcloneClient,
+    dst_ref: FsRef<'_>,
+    combined: &str,
+    dst_case_insensitive: bool,
+    used_dsts: &mut HashSet<String>,
+) -> Result<String, String> {
+    let mut deduped =
+        filename_fix::deduplicate_dst_path_ex(combined, used_dsts, dst_case_insensitive);
+    if deduped != combined {
+        loop {
+            match ep_stat_any_checked(rclone, dst_ref, &deduped).await {
+                Ok(Some(_)) => {
+                    deduped = filename_fix::deduplicate_dst_path_ex(
+                        combined,
+                        used_dsts,
+                        dst_case_insensitive,
+                    );
+                }
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(deduped)
+}
+
+async fn resolve_repaired_dst(
+    ctx: &TransferCtx<'_>,
+    dst_ref: FsRef<'_>,
     dst_prefix: &str,
     raw_target_subpath: &str,
     fix_enabled: bool,
@@ -1466,7 +1651,7 @@ fn resolve_repaired_dst(
         let fix = filename_fix::fix_rel_path(&clean_sub);
         if fix.changed {
             emit_log(
-                app,
+                ctx.app,
                 format!(
                     "  ✨ 파일명 자동 보정: '{}' → '{}' ({})",
                     clean_sub,
@@ -1485,11 +1670,17 @@ fn resolve_repaired_dst(
     } else {
         format!("{dst_prefix}/{final_sub}")
     };
-    // R2-BUG-2: 도착지가 APFS 로컬 브리지면 대소문자·NFD/NFC 충돌까지 자동 분리해 데이터 유실 차단
-    let deduped = filename_fix::deduplicate_dst_path_ex(&combined, used_dsts, dst_case_insensitive);
+    let deduped = find_free_deduped_dst(
+        ctx.rclone,
+        dst_ref,
+        &combined,
+        dst_case_insensitive,
+        used_dsts,
+    )
+    .await?;
     if deduped != combined {
         emit_log(
-            app,
+            ctx.app,
             format!("  ℹ️ 대소문자/정규화 이름 충돌 방지: '{combined}' → '{deduped}'"),
         );
     }
@@ -1513,7 +1704,10 @@ async fn expand_items(
     let mut seen_src_files: HashSet<String> = HashSet::new();
     let mut seen_src_dirs: HashSet<String> = HashSet::new();
     let dst_prefix = security::validate_rel_path(dst_dir, true)?;
+    let src_ref = FsRef::from_endpoint(src);
     let dst_ref = FsRef::from_endpoint(dst);
+    // R5-BUG-1 (C-1): 로컬 브리지(APFS)뿐 아니라 OneDrive/iCloud Mode A도 대소문자 미구분으로 처리
+    let dst_ci = dst_ref.case_insensitive;
 
     for item in items {
         let clean_name = security::validate_single_name(&item.name)?;
@@ -1525,18 +1719,30 @@ async fn expand_items(
                 ));
             }
             let dst_rel = resolve_repaired_dst(
-                ctx.app,
+                ctx,
+                dst_ref,
                 &dst_prefix,
                 &clean_name,
                 fix_korean_filenames,
-                dst.is_local_bridge,
+                dst_ci,
                 &mut used_dsts,
-            )?;
+            )
+            .await?;
+            // R5-BUG-8 (H-4): 최상위 Google Docs/Sheets/Slides는 list_directory에서 Size -1이 0으로 전달되므로
+            // 원격 0B 항목은 실제 stat을 1회 확인해 raw_size(-1)를 보존
+            let (size_val, raw_size_val) = if !src.is_local_bridge && item.size == 0 {
+                match ep_stat_file(ctx.rclone, src_ref, &clean_item_rel, None).await {
+                    Ok(Some(st)) => (st.size.max(0) as u64, st.size),
+                    _ => (item.size, item.size as i64),
+                }
+            } else {
+                (item.size, item.size as i64)
+            };
             tasks.push(FileTask {
                 src_rel: clean_item_rel,
                 dst_rel,
-                size: item.size,
-                raw_size: item.size as i64,
+                size: size_val,
+                raw_size: raw_size_val,
                 origin_dir: None,
                 existed_before: false,
             });
@@ -1568,14 +1774,11 @@ async fn expand_items(
             } else {
                 format!("{dst_prefix}/{repaired_folder}")
             };
-            let base_key = normalize_dst_key(&base_rel, dst.is_local_bridge);
+            let base_key = normalize_dst_key(&base_rel, dst_ci);
             let base_stat = if used_dst_dirs.contains(&base_key) {
                 None
             } else {
-                ep_stat_any(ctx.rclone, dst_ref, &base_rel)
-                    .await
-                    .ok()
-                    .flatten()
+                ep_stat_any_checked(ctx.rclone, dst_ref, &base_rel).await?
             };
             let base_existed = used_dst_dirs.contains(&base_key) || base_stat.is_some();
             // BUG-6 & R3-BUG-4: 도착지에 같은 이름의 파일이 이미 있는 경우 형식 충돌 처리
@@ -1600,8 +1803,8 @@ async fn expand_items(
                 }
             }
 
-            // R3-BUG-3: 동일 전송 내 서로 다른 폴더가 보정/정규화 후 같은 이름이 된 경우
-            // Mode B뿐 아니라 Mode A에서도 자동 번호 분리해 잘못된 병합·건너뜀 방지
+            // R3-BUG-3 & R5-BUG-1: 동일 전송 내 서로 다른 폴더가 보정/정규화/대소문자 충돌로 같은 이름이 된 경우
+            // 자동 번호 분리해 잘못된 병합·건너뜀 방지
             let (target_folder_name, target_folder_rel, folder_existed_before) =
                 if (conflict_policy == "rename" && base_existed)
                     || used_dst_dirs.contains(&base_key)
@@ -1614,14 +1817,12 @@ async fn expand_items(
                         } else {
                             format!("{dst_prefix}/{cand_name}")
                         };
-                        let cand_key = normalize_dst_key(&cand_rel, dst.is_local_bridge);
+                        let cand_key = normalize_dst_key(&cand_rel, dst_ci);
                         if used_dst_dirs.contains(&cand_key) {
                             continue;
                         }
-                        let exists = ep_stat_any(ctx.rclone, dst_ref, &cand_rel)
-                            .await
-                            .ok()
-                            .flatten()
+                        let exists = ep_stat_any_checked(ctx.rclone, dst_ref, &cand_rel)
+                            .await?
                             .is_some();
                         if !exists {
                             emit_log(
@@ -1685,17 +1886,19 @@ async fn expand_items(
                 file_count_in_dir += 1;
                 let raw_dst_sub = format!("{target_folder_name}/{inner_sub}");
                 let dst_rel = resolve_repaired_dst(
-                    ctx.app,
+                    ctx,
+                    dst_ref,
                     &dst_prefix,
                     &raw_dst_sub,
                     fix_korean_filenames,
-                    dst.is_local_bridge,
+                    dst_ci,
                     &mut used_dsts,
-                )?;
-                // R4-BUG-3: 보정·APFS 정규화된 도착 상위 폴더 기준으로 non-empty 추적 (Sub/ vs sub/file.txt 병합 대응)
+                )
+                .await?;
+                // R4-BUG-3 & R5-BUG-1: 보정·대소문자 정규화된 도착 상위 폴더 기준으로 non-empty 추적
                 let mut cur_dst = dst_rel.as_str();
                 while let Some((p, _)) = cur_dst.rsplit_once('/') {
-                    repaired_dirs_with_files.insert(normalize_dst_key(p, dst.is_local_bridge));
+                    repaired_dirs_with_files.insert(normalize_dst_key(p, dst_ci));
                     cur_dst = p;
                 }
                 let raw_size = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1718,8 +1921,9 @@ async fn expand_items(
                 is_empty_dir: file_count_in_dir == 0 && sub_dirs.is_empty(),
                 existed_before: folder_existed_before,
             });
-            // 중첩된 빈 하위 폴더도 빠지지 않도록 기록
-            let mut seen_empty_sub_keys: HashSet<String> = HashSet::new();
+            // P0-3 & R5-BUG-9 (H-5): 빈 하위 폴더뿐 아니라 기존 도착 폴더와 병합되는 비어있지 않은 하위 폴더도
+            // 사전 형식 충돌(파일 vs 폴더) 검사를 위해 dir_tasks에 포함 (is_empty_dir=false로 리포트 오염 방지)
+            let mut seen_sub_keys: HashSet<String> = HashSet::new();
             for sub in sub_dirs {
                 let repaired_sub = if fix_korean_filenames {
                     security::validate_rel_path(&filename_fix::fix_rel_path(&sub).fixed, false)?
@@ -1727,23 +1931,31 @@ async fn expand_items(
                     security::validate_rel_path(&sub, false)?
                 };
                 let dst_sub_rel = format!("{target_folder_rel}/{repaired_sub}");
-                let dst_sub_key = normalize_dst_key(&dst_sub_rel, dst.is_local_bridge);
-                if repaired_dirs_with_files.contains(&dst_sub_key)
-                    || !seen_empty_sub_keys.insert(dst_sub_key)
-                {
+                let dst_sub_key = normalize_dst_key(&dst_sub_rel, dst_ci);
+                if !seen_sub_keys.insert(dst_sub_key.clone()) {
                     continue;
                 }
-                let sub_existed = ep_stat_any(ctx.rclone, dst_ref, &dst_sub_rel)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
+                let is_empty_sub = !repaired_dirs_with_files.contains(&dst_sub_key);
+                // 기존 도착 폴더가 없었으면 하위 폴더도 신규이므로 불필요한 원격 stat 생략
+                let sub_stat = if folder_existed_before {
+                    match ep_stat_any_checked(ctx.rclone, dst_ref, &dst_sub_rel).await {
+                        Ok(st) => st,
+                        Err(e) if is_not_a_directory_err(&e) => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                let sub_is_file_conflict = matches!(sub_stat, Some(ref st) if !st.is_dir);
+                if !is_empty_sub && !sub_is_file_conflict {
+                    continue;
+                }
                 dir_tasks.push(DirTask {
                     origin_dir: clean_item_rel.clone(),
                     src_rel: format!("{clean_item_rel}/{sub}"),
                     dst_rel: dst_sub_rel,
-                    is_empty_dir: true,
-                    existed_before: sub_existed,
+                    is_empty_dir: is_empty_sub,
+                    existed_before: sub_stat.is_some(),
                 });
             }
         }
@@ -1759,10 +1971,8 @@ async fn expand_items(
         }
     }
 
-    // R4-BUG-3: 서로 다른 출발지 경로(예: 대소문자·한글 보정)가 도착지에서 동명 파일+폴더로 충돌하는 경우 자동 분리
-    for (old_p, new_p) in
-        resolve_file_dir_path_collisions(&mut tasks, &dir_tasks, dst.is_local_bridge)
-    {
+    // R4-BUG-3 & R5-BUG-1: 서로 다른 출발지 경로(예: 대소문자·한글 보정)가 도착지에서 동명 파일+폴더로 충돌하는 경우 자동 분리
+    for (old_p, new_p) in resolve_file_dir_path_collisions(&mut tasks, &dir_tasks, dst_ci) {
         emit_log(
             ctx.app,
             format!("  ℹ️ 동명 파일·폴더 충돌 방지: '{old_p}' → '{new_p}'"),
@@ -1772,8 +1982,9 @@ async fn expand_items(
     Ok((tasks, origin_dirs, dir_tasks))
 }
 
-/// P0-3, BUG-6, BUG-8: 빈 폴더(또는 새로 생성할 도착 폴더)를 생성·검증하고
-/// 건너뛴 폴더의 상위 origin_dir을 보호 카운트에 정확히 기록합니다.
+/// P0-3, BUG-6, BUG-8, R5-BUG-9 (H-5), R5-BUG-10 (M-1):
+/// 빈 폴더(또는 새로 생성할 도착 폴더)를 생성·검증하고, 파일-폴더 형식 충돌로 건너뛴
+/// 도착 폴더 prefix 집합(skipped_dir_prefixes)을 반환해 하위 파일 전송도 사전 차단합니다.
 async fn ensure_destination_dirs(
     ctx: &TransferCtx<'_>,
     req: &TransferRequest,
@@ -1781,22 +1992,37 @@ async fn ensure_destination_dirs(
     dir_protected_counts: &mut HashMap<String, usize>,
     report: &mut TransferReport,
     created_dst_dirs: &mut HashSet<String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let dst_ref = FsRef::from_endpoint(&req.dst);
+    let mut skipped_dir_prefixes: Vec<String> = Vec::new();
     for dt in dir_tasks {
         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
-            return Err("사용자가 전송을 취소했습니다.".to_string());
+            return Err(CANCELLED_ERR_MSG.to_string());
         }
-        // BUG-6: 도착지 동일 경로에 이미 '파일'이 존재하는지 확인
-        let existing_stat = ep_stat_any(ctx.rclone, dst_ref, &dt.dst_rel)
-            .await
-            .ok()
-            .flatten();
+        // R5-BUG-3 & BUG-6: 도착지 동일 경로에 이미 '파일'이 존재하는지 오류 묵살 없이 확인
+        let existing_stat = match ep_stat_any_checked(ctx.rclone, dst_ref, &dt.dst_rel).await {
+            Ok(st) => st,
+            Err(e) if is_not_a_directory_err(&e) => {
+                if req.conflict_policy == "skip" {
+                    *dir_protected_counts
+                        .entry(dt.origin_dir.clone())
+                        .or_insert(0) += 1;
+                    skipped_dir_prefixes.push(normalize_dst_key(&dt.dst_rel, dst_ref.case_insensitive));
+                    continue;
+                }
+                return Err(format!(
+                    "도착지 상위 경로에 같은 이름의 파일이 이미 있어 폴더를 생성할 수 없습니다: {}",
+                    dt.dst_rel
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         if matches!(existing_stat, Some(ref st) if !st.is_dir) {
             if req.conflict_policy == "skip" {
                 *dir_protected_counts
                     .entry(dt.origin_dir.clone())
                     .or_insert(0) += 1;
+                skipped_dir_prefixes.push(normalize_dst_key(&dt.dst_rel, dst_ref.case_insensitive));
                 emit_log(
                     ctx.app,
                     format!(
@@ -1856,6 +2082,42 @@ async fn ensure_destination_dirs(
             continue;
         }
 
+        // R5-BUG-10 (M-1): OneDrive Mode B 이동 시 서버가 동기화를 거부하는 금지 폴더명(CON, 끝 점/공백 등)은
+        // 로컬 mkdir만 성공하고 서버 반영이 거부될 수 있으므로 원본 빈 폴더 삭제를 차단합니다.
+        if req.move_mode
+            && dt.is_empty_dir
+            && req.dst.is_local_bridge
+            && req.dst.provider == "onedrive"
+            && dt.dst_rel.split('/').any(is_onedrive_invalid_segment)
+        {
+            *dir_protected_counts
+                .entry(dt.origin_dir.clone())
+                .or_insert(0) += 1;
+            emit_log(
+                ctx.app,
+                format!(
+                    "  🛡️ [원본 보호] OneDrive 서버 정책상 동기화할 수 없는 폴더명({}) — 원본 폴더를 보존합니다.",
+                    dt.dst_rel
+                ),
+            );
+            report.push(VerificationItemRecord {
+                src_rel: dt.src_rel.clone(),
+                dst_rel: dt.dst_rel.clone(),
+                is_dir: true,
+                size: 0,
+                verified: false,
+                method: "OneDrive 금지 폴더명 보호".into(),
+                hash_algo: None,
+                hash_short: None,
+                source_action: "protected".into(),
+                cloud_sync_state: "error".into(),
+                skipped: false,
+                kept_local_after_evict: true,
+                note: "OneDrive 예약어·끝 점/공백 등 동기화 불가 폴더명으로 원본 보존".into(),
+            });
+            continue;
+        }
+
         // 로컬 브리지면 먼저 안전 경로로 생성, 그 외/공통으로 rclone mkdir 호출
         if req.dst.is_local_bridge {
             if let Some(root) = req.dst.local_root.as_deref() {
@@ -1868,7 +2130,7 @@ async fn ensure_destination_dirs(
         ep_mkdir(ctx.rclone, dst_ref, &dt.dst_rel).await?;
 
         // 도착지에 실제로 폴더가 생성되었는지 확인 (실패 시 성공으로 보고 금지!)
-        let stat = ep_stat_any(ctx.rclone, dst_ref, &dt.dst_rel).await?;
+        let stat = ep_stat_any_checked(ctx.rclone, dst_ref, &dt.dst_rel).await?;
         if !matches!(stat, Some(s) if s.is_dir) {
             return Err(format!(
                 "도착지에 폴더를 생성했으나 확인되지 않았습니다: {}",
@@ -1906,7 +2168,34 @@ async fn ensure_destination_dirs(
             });
         }
     }
-    Ok(())
+    Ok(skipped_dir_prefixes)
+}
+
+/// R5-BUG-9 (H-5): 상위 폴더가 파일-폴더 형식 충돌로 건너뛰어진 경우, 그 하위 파일 task도 사전 건너뛰기 처리
+fn filter_tasks_under_skipped_dirs(
+    app: &AppHandle,
+    tasks: Vec<FileTask>,
+    skipped_dir_prefixes: &[String],
+    dst_case_insensitive: bool,
+    report: &mut TransferReport,
+    dir_protected_counts: &mut HashMap<String, usize>,
+) -> Vec<FileTask> {
+    if skipped_dir_prefixes.is_empty() {
+        return tasks;
+    }
+    let mut kept = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let key = normalize_dst_key(&task.dst_rel, dst_case_insensitive);
+        let under_skipped = skipped_dir_prefixes
+            .iter()
+            .any(|p| key == *p || key.starts_with(&format!("{p}/")));
+        if under_skipped {
+            record_conflict_skip(app, report, dir_protected_counts, task);
+        } else {
+            kept.push(task);
+        }
+    }
+    kept
 }
 
 async fn make_next_batch(
@@ -2014,8 +2303,10 @@ async fn try_evict(app: &AppHandle, path: &Path, provider: &str, role_label: &st
         // APFS SF_DATALESS 플래그 반영 대기 후 실제 로컬 상태 재확인
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    let still_local = macos_bridge::is_downloaded_locally(&path_str).await;
-    let confirmed_evicted = !still_local;
+    // R5-BUG-10 (M-4): 브리지 호출 자체가 실패(None)하거나 evict API가 실패(ok=false)한 경우
+    // 거짓으로 '비우기 완료'를 보고하지 않고 실제 Some(false)일 때만 확정
+    let checked = macos_bridge::is_downloaded_locally_checked(&path_str).await;
+    let confirmed_evicted = ok && matches!(checked, Some(false));
 
     if confirmed_evicted {
         emit_log(
@@ -2198,7 +2489,6 @@ async fn cleanup_empty_source_dirs(
                     && item.is_dir
                 {
                     item.source_action = "deleted".into();
-                    report.deleted_count += 1;
                     report.dir_deleted_count += 1;
                 }
             }
@@ -2235,7 +2525,7 @@ async fn run_verified_direct_move(
     let src_ref = FsRef::from_endpoint(&req.src);
     let dst_ref = FsRef::from_endpoint(&req.dst);
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
-    ensure_destination_dirs(
+    let skipped_dir_prefixes = ensure_destination_dirs(
         ctx,
         req,
         &dir_tasks,
@@ -2244,6 +2534,14 @@ async fn run_verified_direct_move(
         created_dst_dirs,
     )
     .await?;
+    let tasks = filter_tasks_under_skipped_dirs(
+        ctx.app,
+        tasks,
+        &skipped_dir_prefixes,
+        dst_ref.case_insensitive,
+        report,
+        &mut dir_protected_counts,
+    );
 
     // B5: Mode A 직접 전송도 대상 파일·빈 폴더 수와 Mode A 직접 경로 안내를 명확히 기록
     let empty_dir_count = dir_tasks.iter().filter(|d| d.is_empty_dir).count();
@@ -2317,13 +2615,13 @@ async fn run_verified_direct_move(
         format!("1단계: 전체 파일 복사 중 (0/{total})"),
         ctx.skipped_stages,
     );
-    let mut copied_tasks: Vec<FileTask> = Vec::with_capacity(total);
+    let mut copied_tasks: Vec<(FileTask, Option<(i64, String)>)> = Vec::with_capacity(total);
     let phase1_started = Instant::now();
     let mut phase1_transferred_bytes: u64 = 0;
 
     for (idx, task) in active_tasks.into_iter().enumerate() {
         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
-            return Err("사용자가 전송을 취소했습니다.".to_string());
+            return Err(CANCELLED_ERR_MSG.to_string());
         }
         let existed_before = task.existed_before;
         assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
@@ -2335,6 +2633,18 @@ async fn run_verified_direct_move(
             calc_percent(idx, total, 0.25),
             format!("{}/{total} 복사 중 · {fname}", idx + 1),
         );
+
+        // R5-BUG-5 (H-1): 공통 해시가 없는 API 조합(gdrive <-> onedrive 등)에서는 Phase 1 복사 직전
+        // 출발지 (크기, ModTime)을 스냅샷해 Phase 1~2 사이 동일 크기 수정(TOCTOU)으로 인한 유실을 차단
+        let pre_copy_src_snap = if common_hash.is_none() {
+            ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| (s.size, s.mod_time))
+        } else {
+            None
+        };
 
         let copy_started = Instant::now();
         ep_copy_file_and_wait(
@@ -2357,7 +2667,7 @@ async fn run_verified_direct_move(
             existed_before,
         });
         emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
-        copied_tasks.push(task);
+        copied_tasks.push((task, pre_copy_src_snap));
     }
     // P12: 다수의 소용량 파일 합계가 >= 4 MB인 경우 전체 단계 집계 처리량으로 EWMA 학습 보강
     let _ = ctx
@@ -2376,7 +2686,7 @@ async fn run_verified_direct_move(
         format!("  ✓ 1단계 복사 완료 ({}/{total}개)", copied_tasks.len()),
     );
 
-    // Phase 2: Integrity Verification Gate (R4-BUG-2: 1단계의 오래된 스냅샷 대신 최신 실시간 출발지와 대조)
+    // Phase 2: Integrity Verification Gate (R4-BUG-2 + R5-BUG-5: Phase 1~2 사이 출발지 수정 여부까지 검사)
     let active_total = copied_tasks.len();
     emit_stage(
         ctx.app,
@@ -2386,9 +2696,9 @@ async fn run_verified_direct_move(
     );
     let mut verified_list: Vec<(FileTask, VerifyOutcome)> = Vec::with_capacity(active_total);
 
-    for (idx, task) in copied_tasks.into_iter().enumerate() {
+    for (idx, (task, pre_copy_src_snap)) in copied_tasks.into_iter().enumerate() {
         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
-            return Err("사용자가 전송을 취소했습니다.".to_string());
+            return Err(CANCELLED_ERR_MSG.to_string());
         }
         let fname = basename(&task.dst_rel);
         emit_progress(
@@ -2399,7 +2709,7 @@ async fn run_verified_direct_move(
             format!("{}/{active_total} 무결성 검증 중 · {fname}", idx + 1),
         );
 
-        let outcome = verify_with_retries(
+        let mut outcome = verify_with_retries(
             ctx,
             src_ref,
             dst_ref,
@@ -2409,6 +2719,52 @@ async fn run_verified_direct_move(
             None,
         )
         .await?;
+
+        // R5-BUG-5 (H-1): 공통 해시 미지원 실용형 검증에서 Phase 1 복사 중/이후 출발지 파일이 수정된 경우
+        // 도착지가 구버전(v1)일 수 있으므로 최신 출발지 기준으로 1회 안전 재복사 후 재검증 (불일치 시 원본 보호)
+        if outcome.passed && common_hash.is_none() {
+            if let Some((pre_sz, pre_mt)) = pre_copy_src_snap.as_ref() {
+                let changed_during_p1 = (*pre_sz >= 0 && outcome.verified_size != *pre_sz)
+                    || (!pre_mt.is_empty()
+                        && !outcome.verified_src_mod_time.is_empty()
+                        && outcome.verified_src_mod_time != *pre_mt);
+                if changed_during_p1 {
+                    emit_log(
+                        ctx.app,
+                        format!("  🔁 [{fname}] 1단계 복사 이후 출발지 변경 감지 — 최신본으로 1회 재복사 및 재검증..."),
+                    );
+                    let fresh_before = ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                        .await
+                        .ok()
+                        .flatten();
+                    ep_copy_file_and_wait(ctx, src_ref, &task.src_rel, dst_ref, &task.dst_rel, true)
+                        .await?;
+                    outcome = verify_with_retries(
+                        ctx,
+                        src_ref,
+                        dst_ref,
+                        &task.src_rel,
+                        &task.dst_rel,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    if outcome.passed {
+                        if let Some(fb) = fresh_before {
+                            if !fb.mod_time.is_empty()
+                                && !outcome.verified_src_mod_time.is_empty()
+                                && outcome.verified_src_mod_time != fb.mod_time
+                            {
+                                outcome.passed = false;
+                                outcome.method = "원본 변경 감지 보호".into();
+                                outcome.reason =
+                                    "재복사 도중 출발지가 다시 수정되어 최신 원본을 보호합니다.".into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if outcome.passed {
             let hash_disp = outcome
@@ -2563,7 +2919,7 @@ async fn run_direct(
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
 
     emit_stage(ctx.app, "copy", "직접 전송 진행 중...", ctx.skipped_stages);
-    ensure_destination_dirs(
+    let skipped_dir_prefixes = ensure_destination_dirs(
         ctx,
         req,
         &dir_tasks,
@@ -2572,6 +2928,14 @@ async fn run_direct(
         created_dst_dirs,
     )
     .await?;
+    let tasks = filter_tasks_under_skipped_dirs(
+        ctx.app,
+        tasks,
+        &skipped_dir_prefixes,
+        dst_ref.case_insensitive,
+        report,
+        &mut dir_protected_counts,
+    );
 
     // B5: Mode A 직접 전송에서도 대상 파일/폴더 수와 Mode A 직접 경로 생략 안내를 통일 출력
     let empty_dir_count = dir_tasks.iter().filter(|d| d.is_empty_dir).count();
@@ -2655,6 +3019,16 @@ async fn run_direct(
         );
 
         let t0 = Instant::now();
+        // R5-BUG-8 (H-4): 일반 이동 직전에 출발지 실시간 크기를 스냅샷해 가상 문서(-1) 및 목록 조회 후 크기 변동 파일 오탐 방지
+        let pre_move_src_size = if req.move_mode {
+            ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.size)
+        } else {
+            None
+        };
         if req.move_mode {
             ep_move_file_and_wait(
                 ctx,
@@ -2684,7 +3058,7 @@ async fn run_direct(
             .record_throughput(task.size, t0.elapsed().as_secs_f64())
             .await;
 
-        // BE-2 & R4-BUG-5: 직접 복사/이동 완료 후 도착 파일 존재와 바이트 크기 확인 (가상 문서 raw_size<0 예외 허용)
+        // BE-2, R4-BUG-5 & R5-BUG-8: 직접 복사/이동 완료 후 도착 파일 존재와 바이트 크기 확인 (가상 문서 raw_size<0 및 실시간 크기 변동 대응)
         let dst_stat = ep_stat_file(ctx.rclone, dst_ref, &task.dst_rel, None).await?;
         let live_src_size = if !req.move_mode && task.raw_size >= 0 {
             ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
@@ -2693,13 +3067,14 @@ async fn run_direct(
                 .flatten()
                 .map(|s| s.size)
         } else {
-            None
+            pre_move_src_size
         };
+        let is_virtual_src = task.raw_size < 0 || matches!(live_src_size, Some(sz) if sz < 0);
         let actual_report_size = match dst_stat {
             Some(st)
                 if !st.is_dir
                     && (st.size < 0
-                        || task.raw_size < 0
+                        || is_virtual_src
                         || st.size as u64 == task.size
                         || live_src_size == Some(st.size)) =>
             {
@@ -2837,11 +3212,20 @@ async fn run_bridged(
                         .map(|p| p.to_string_lossy().to_string())
                 })
                 .collect();
-            if !local_paths.is_empty() {
-                let status_map = macos_bridge::is_downloaded_batch(&local_paths).await;
-                any_src_dataless = local_paths
+            // R5-BUG-6 (H-2): 대량 파일 폴더에서 status-batch가 장시간 취소 불능 블로킹되지 않도록
+            // 200건씩 분할 조회 + 취소 확인 + 첫 dataless 발견 즉시 단락 종료
+            for chunk in local_paths.chunks(200) {
+                if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
+                    return Err(CANCELLED_ERR_MSG.to_string());
+                }
+                let status_map = macos_bridge::is_downloaded_batch(chunk).await;
+                if chunk
                     .iter()
-                    .any(|p| !status_map.get(p).copied().unwrap_or(false));
+                    .any(|p| !status_map.get(p).copied().unwrap_or(false))
+                {
+                    any_src_dataless = true;
+                    break;
+                }
             }
         }
         determine_bridge_disk_multiplier(true, true, any_src_dataless, same_volume)
@@ -2886,23 +3270,63 @@ async fn run_bridged(
             // R3-BUG-2: Google Drive Mode B('My Drive/' / '내 드라이브/') 경로를 Mode A('gdrive:') 경로로 안전 변환
             let mapped_src = map_bridge_rel_to_api_fallback(&req.src, &ov.src_rel);
             let mapped_dst = map_bridge_rel_to_api_fallback(&req.dst, &ov.dst_rel);
-            if let (Some(fs_s), Some(fs_d), Some((fb_src_rel, _)), Some((fb_dst_rel, _))) =
+            if let (Some(fs_s), Some(fs_d), Some((fb_src_rel, _)), Some((fb_dst_rel_raw, _))) =
                 (fb_src, fb_dst, mapped_src, mapped_dst)
             {
                 let fb_src_ref = FsRef {
                     fs: &fs_s,
                     is_local_bridge: false,
+                    case_insensitive: req.src.provider == "onedrive" || req.src.provider == "icloud",
                 };
                 let fb_dst_ref = FsRef {
                     fs: &fs_d,
                     is_local_bridge: false,
+                    case_insensitive: req.dst.provider == "onedrive" || req.dst.provider == "icloud",
                 };
-                let existed_before = ov.existed_before;
-                if security::is_same_destination(&fs_s, &fb_src_rel, &fs_d, &fb_dst_rel) {
+                // R5-BUG-4 (C-4): Mode A 우회 실행 전 (1) 출발지 리모트가 동일 계정·동일 크기 파일인지 확인하고
+                // (2) 실제 Mode A 도착지(fb_dst_ref) 기준으로 충돌 정책을 재검증해 타 계정 오덮어쓰기·오삭제 차단
+                let src_account_matches = if req.src.is_local_bridge {
+                    matches!(
+                        ep_stat_file(ctx.rclone, fb_src_ref, &fb_src_rel, None).await,
+                        Ok(Some(st)) if !st.is_dir && (ov.raw_size < 0 || st.size as u64 == ov.size)
+                    )
+                } else {
+                    true
+                };
+                if !src_account_matches {
+                    return Err(format!(
+                        "초대용량 파일 '{}'({})의 Mode A 우회 계정이 로컬 브리지 계정과 일치하지 않아 안전을 위해 중단했습니다. SSD 여유 공간을 확보한 뒤 다시 시도해 주세요.",
+                        ov.src_rel,
+                        format_bytes_human(ov.size)
+                    ));
+                }
+
+                let mut fb_used_dsts: HashSet<String> = HashSet::new();
+                let Some((fb_dst_rel, existed_before)) = resolve_conflict_target(
+                    ctx.rclone,
+                    fb_dst_ref,
+                    &fb_dst_rel_raw,
+                    &req.conflict_policy,
+                    &mut fb_used_dsts,
+                    None,
+                )
+                .await?
+                else {
+                    record_conflict_skip(ctx.app, report, &mut dir_protected_counts, ov);
+                    done += 1;
+                    continue;
+                };
+                if security::is_same_destination_ex(
+                    &fs_s,
+                    &fb_src_rel,
+                    &fs_d,
+                    &fb_dst_rel,
+                    fb_src_ref.case_insensitive && fb_dst_ref.case_insensitive,
+                ) {
                     return Err("출발지와 도착지가 동일한 경로입니다.".to_string());
                 }
 
-                let ov_name = basename(&ov.dst_rel);
+                let ov_name = basename(&fb_dst_rel);
                 emit_log(
                     ctx.app,
                     format!(
@@ -2931,10 +3355,12 @@ async fn run_bridged(
                         existed_before,
                     )
                     .await?;
-                    created_dsts.push(CreatedDstRecord {
-                        rel_path: ov.dst_rel.clone(),
-                        existed_before,
-                    });
+                    if !req.dst.is_local_bridge {
+                        created_dsts.push(CreatedDstRecord {
+                            rel_path: fb_dst_rel.clone(),
+                            existed_before,
+                        });
+                    }
                     emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
 
                     emit_stage(
@@ -2956,7 +3382,7 @@ async fn run_bridged(
 
                     if outcome.passed {
                         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
-                            return Err("사용자가 전송을 취소했습니다.".to_string());
+                            return Err(CANCELLED_ERR_MSG.to_string());
                         }
                         emit_stage(
                             ctx.app,
@@ -2966,6 +3392,7 @@ async fn run_bridged(
                         );
                         let mut ov_commit = ov.clone();
                         ov_commit.src_rel = fb_src_rel.clone();
+                        ov_commit.dst_rel = fb_dst_rel.clone();
                         let _ = commit_source_delete(
                             ctx,
                             fb_src_ref,
@@ -2997,7 +3424,7 @@ async fn run_bridged(
                         emit_log(ctx.app, format!("  🛡️ [원본 보호] {ov_name} — {}", outcome.reason));
                         report.push(VerificationItemRecord {
                             src_rel: ov.src_rel,
-                            dst_rel: ov.dst_rel,
+                            dst_rel: fb_dst_rel,
                             is_dir: false,
                             size: ov.size as i64,
                             verified: false,
@@ -3022,7 +3449,7 @@ async fn run_bridged(
                             existed_before,
                         )
                         .await?;
-                        committed_dsts.insert(ov.dst_rel.clone());
+                        committed_dsts.insert(fb_dst_rel.clone());
                     } else {
                         ep_copy_file_and_wait(
                             ctx,
@@ -3034,18 +3461,39 @@ async fn run_bridged(
                         )
                         .await?;
                     }
-                    created_dsts.push(CreatedDstRecord {
-                        rel_path: ov.dst_rel.clone(),
-                        existed_before,
-                    });
+                    // R5-BUG-4 (C-4): 일반 Mode A 우회에서도 도착지 파일 존재·바이트 크기 사후 확인 필수 수행
+                    let fb_dst_stat = ep_stat_file(ctx.rclone, fb_dst_ref, &fb_dst_rel, None).await?;
+                    let actual_fb_size = match fb_dst_stat {
+                        Some(st) if !st.is_dir && (st.size < 0 || ov.raw_size < 0 || st.size as u64 == ov.size) => {
+                            if st.size >= 0 { st.size } else { ov.size as i64 }
+                        }
+                        Some(st) => {
+                            return Err(format!(
+                                "Mode A 우회 후 도착 파일 크기가 일치하지 않습니다: {fb_dst_rel} (기대 {} ≠ 실제 {} B)",
+                                format_bytes_human(ov.size),
+                                st.size
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "Mode A 우회 후 도착지에서 파일을 찾을 수 없습니다: {fb_dst_rel}"
+                            ));
+                        }
+                    };
+                    if !req.dst.is_local_bridge {
+                        created_dsts.push(CreatedDstRecord {
+                            rel_path: fb_dst_rel.clone(),
+                            existed_before,
+                        });
+                    }
                     emit_dst_updated(ctx.app, &req.dst.fs, &req.dst_dir);
                     report.push(VerificationItemRecord {
                         src_rel: ov.src_rel,
-                        dst_rel: ov.dst_rel,
+                        dst_rel: fb_dst_rel,
                         is_dir: false,
-                        size: ov.size as i64,
+                        size: actual_fb_size,
                         verified: false,
-                        method: "Mode A 우회 완료 (해시 검증 없음)".into(),
+                        method: "Mode A 우회 완료 · 크기 확인 (해시 검증 없음)".into(),
                         hash_algo: None,
                         hash_short: None,
                         source_action: if req.move_mode {
@@ -3056,7 +3504,7 @@ async fn run_bridged(
                         cloud_sync_state: "na".into(),
                         skipped: false,
                         kept_local_after_evict: false,
-                        note: "초대용량 Mode A 우회".into(),
+                        note: "초대용량 Mode A 우회 · 도착 존재·크기 확인 완료".into(),
                     });
                 }
                 done += 1;
@@ -3098,6 +3546,10 @@ async fn run_bridged(
             let mut batch_transferred_bytes: u64 = 0;
 
             for task in batch {
+                // R5-BUG-7 (H-3): 배치 내 파일 간 취소 즉시 중단 (try_evict 중 취소된 경우 다음 파일 실행 차단)
+                if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
+                    return Err(CANCELLED_ERR_MSG.to_string());
+                }
                 let existed_before = task.existed_before;
                 assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
 
@@ -3261,6 +3713,16 @@ async fn run_bridged(
                     }
                 } else {
                     let file_t0 = Instant::now();
+                    // R5-BUG-8 (H-4): 일반 이동 직전에 출발지 실시간 크기를 스냅샷해 크기 변동 오탐 방지
+                    let pre_move_src_size = if req.move_mode {
+                        ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|s| s.size)
+                    } else {
+                        None
+                    };
                     if req.move_mode {
                         ep_move_file_and_wait(
                             ctx,
@@ -3288,7 +3750,7 @@ async fn run_bridged(
                         .ctrl
                         .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                         .await;
-                    // BUG-9 & R4-BUG-5: Case 1 일반 복사/이동에서도 도착 파일 존재와 바이트 크기 확인 (가상 문서 예외 포함)
+                    // BUG-9, R4-BUG-5 & R5-BUG-8: Case 1 일반 복사/이동에서도 도착 파일 존재와 바이트 크기 확인
                     let dst_stat = ep_stat_file(ctx.rclone, dst_ref, &task.dst_rel, None).await?;
                     let live_src_size = if !req.move_mode && task.raw_size >= 0 {
                         ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
@@ -3297,13 +3759,15 @@ async fn run_bridged(
                             .flatten()
                             .map(|s| s.size)
                     } else {
-                        None
+                        pre_move_src_size
                     };
+                    let is_virtual_src =
+                        task.raw_size < 0 || matches!(live_src_size, Some(sz) if sz < 0);
                     let actual_report_size = match dst_stat {
                         Some(st)
                             if !st.is_dir
                                 && (st.size < 0
-                                    || task.raw_size < 0
+                                    || is_virtual_src
                                     || st.size as u64 == task.size
                                     || live_src_size == Some(st.size)) =>
                         {
@@ -3393,6 +3857,10 @@ async fn run_bridged(
         let mut case2_transferred_bytes: u64 = 0;
 
         for task in batch {
+            // R5-BUG-7 (H-3): 배치 내 파일 간 취소 즉시 중단 (create_dir_all 및 후속 복사 실행 차단)
+            if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
+                return Err(CANCELLED_ERR_MSG.to_string());
+            }
             let existed_before = task.existed_before;
             assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
 
@@ -3473,6 +3941,18 @@ async fn run_bridged(
                 calc_percent(written_total, total, 0.25),
                 format!("{}/{total} 로컬 쓰기 중 · {dst_name}", written_total + 1),
             );
+            // R5-BUG-5 (H-1): 무결성 검증 비활성 이동에서도 복사 직전 출발지 (크기, ModTime)을 스냅샷해
+            // Sync Gate 대기 중 원본 수정(TOCTOU)이 발생하면 삭제를 차단합니다.
+            let pre_copy_src_freshness = if req.move_mode && !verify_move {
+                ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| (s.size, s.mod_time))
+            } else {
+                None
+            };
+
             let file_t0 = Instant::now();
             ep_copy_file_and_wait(
                 ctx,
@@ -3488,6 +3968,41 @@ async fn run_bridged(
                 .ctrl
                 .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                 .await;
+
+            // R5-BUG-5 (H-1): Case 2 복사/일반 이동에서도 로컬 기록 직후 실제 파일 존재·크기를 검증해
+            // 잘린(truncated) 0B 파일이 Sync Gate를 통과해 완료로 오보고되는 문제를 원천 차단
+            if !verify_move {
+                let dst_meta = std::fs::metadata(&dst_local).map_err(|e| {
+                    format!(
+                        "로컬 브리지 기록 후 도착 파일을 확인할 수 없습니다({}): {e}",
+                        task.dst_rel
+                    )
+                })?;
+                if dst_meta.is_dir() {
+                    return Err(format!(
+                        "도착지 경로가 파일이 아니라 폴더입니다: {}",
+                        task.dst_rel
+                    ));
+                }
+                let written_len = dst_meta.len();
+                if task.raw_size >= 0 && written_len != task.size {
+                    let live_src_size = ep_stat_file(ctx.rclone, src_ref, &task.src_rel, None)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.size);
+                    let matches_live =
+                        matches!(live_src_size, Some(sz) if sz < 0 || sz as u64 == written_len);
+                    if !matches_live {
+                        return Err(format!(
+                            "로컬 브리지 도착 파일 크기가 일치하지 않습니다: {} (기대 {} ≠ 실제 {} B)",
+                            task.dst_rel,
+                            format_bytes_human(task.size),
+                            written_len
+                        ));
+                    }
+                }
+            }
 
             written_total += 1;
             created_dsts.push(CreatedDstRecord {
@@ -3565,6 +4080,7 @@ async fn run_bridged(
                 existed_before,
                 src_local,
                 was_src_local,
+                pre_copy_src_freshness,
             });
         }
 
@@ -3603,6 +4119,7 @@ async fn run_bridged(
                 existed_before,
                 src_local,
                 was_src_local,
+                pre_copy_src_freshness,
             } = rec;
             let dst_name = basename(&task.dst_rel);
             // R4-BUG-5: 가상 문서(raw_size < 0)이거나 일반 복사일 때는 로컬 실제 기록 크기를 사용해 Sync Gate 오판 방지
@@ -3841,7 +4358,7 @@ async fn run_bridged(
                                         None,
                                         expected_sz.max(0),
                                         "클라우드 서버 업로드 확인 완료".into(),
-                                        None,
+                                        pre_copy_src_freshness,
                                     ),
                                 };
                             // R2-BUG-7: 원본 삭제 순간에도 도착지 클라우드+로컬 이중 안전을 유지하기 위해
@@ -3956,8 +4473,11 @@ async fn run_bridged(
                                 info.user_summary()
                             ),
                         );
+                        let initial_meta = std::fs::metadata(&dst_local).ok();
+                        let initial_mtime = initial_meta.as_ref().and_then(|m| m.modified().ok());
                         spawn_delayed_sync_watcher(
                             ctx.app.clone(),
+                            ctx.ctrl.running.clone(),
                             dst_local.clone(),
                             req.dst.fs.clone(),
                             req.dst_dir.clone(),
@@ -3968,6 +4488,7 @@ async fn run_bridged(
                             } else {
                                 None
                             },
+                            initial_mtime,
                         );
                         report.push(VerificationItemRecord {
                             src_rel: task.src_rel,
@@ -4026,7 +4547,8 @@ async fn run_bridged(
                         } else {
                             "kept".into()
                         },
-                        cloud_sync_state: "delayed".into(),
+                        // R5-BUG-2: 업로드 오류를 '지연(delayed)'으로 위장하지 않고 'error'로 정확히 기록
+                        cloud_sync_state: "error".into(),
                         skipped: false,
                         kept_local_after_evict: true,
                         note: format!(
@@ -4106,28 +4628,57 @@ async fn run_bridged(
     Ok(())
 }
 
-/// BE-1: 복사 모드에서 Sync Gate가 지연으로 끝난 Mode B 파일을 백그라운드에서 계속 확인하고,
-/// 나중에 클라우드 서버 업로드가 확정되면 목록 갱신 및 (Sync Gate 통과 후) Evict를 수행합니다.
+/// BE-1 & R5-BUG-10 (M-2): 복사 모드에서 Sync Gate가 지연으로 끝난 Mode B 파일을 백그라운드에서 계속 감시.
+/// - 동시 실행 워처를 최대 4개로 제한해 오프라인 대량 배치 시 서브프로세스 폭주 방지
+/// - UploadState::Error 감지 시 즉시 종료 (오류 파일 Evict 금지)
+/// - 사용자 수정(mtime/크기 변동) 또는 새 전송 진행 중에는 Evict 중단
+/// - 연속 2회 Uploaded 확인 후에만 공식 evictUbiquitousItem 호출
+#[allow(clippy::too_many_arguments)]
 fn spawn_delayed_sync_watcher(
     app: AppHandle,
+    transfer_running: Arc<AtomicBool>,
     dst_local: std::path::PathBuf,
     dst_fs: String,
     dst_dir: String,
     dst_rel: String,
     provider: String,
     expected_size: Option<i64>,
+    initial_mtime: Option<SystemTime>,
 ) {
     tokio::spawn(async move {
+        let sem = delayed_watcher_semaphore();
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
         let path_str = dst_local.to_string_lossy().to_string();
         let name = basename(&dst_rel);
+        let mut uploaded_streak: u32 = 0;
         // 5초 간격으로 최대 10분간 후속 업로드 완료 여부를 감시
         for _ in 0..120 {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let info = macos_bridge::check_upload_state(&path_str, expected_size).await;
-            if !info.exists {
+            if !info.exists || info.state == UploadState::Error {
                 return;
             }
+            if let Some(exp_mt) = initial_mtime {
+                if let Ok(cur_meta) = std::fs::metadata(&dst_local) {
+                    if let Ok(cur_mt) = cur_meta.modified() {
+                        if cur_mt != exp_mt {
+                            // 사용자가 파일을 수정했으므로 백그라운드 Evict를 안전하게 중단
+                            return;
+                        }
+                    }
+                }
+            }
             if info.state == UploadState::Uploaded {
+                uploaded_streak += 1;
+                if uploaded_streak < 2 {
+                    continue;
+                }
+                if transfer_running.load(Ordering::Relaxed) {
+                    // 다른 전송이 진행 중이면 충돌 방지를 위해 Evict를 보류
+                    continue;
+                }
                 emit_log(
                     &app,
                     format!(
@@ -4147,6 +4698,8 @@ fn spawn_delayed_sync_watcher(
                     },
                 );
                 return;
+            } else {
+                uploaded_streak = 0;
             }
         }
     });
@@ -4264,9 +4817,10 @@ pub async fn execute_transfer(
             return Err("전송할 파일 또는 폴더가 없습니다.".to_string());
         }
 
-        // P0-3 & BUG-8: 빈 폴더 및 새로 생성될 도착 폴더를 먼저 생성·검증하고 보호 카운트를 run_bridged까지 전달
+        // P0-3, BUG-8 & R5-BUG-9: 빈 폴더 및 새로 생성될 도착 폴더를 먼저 생성·검증하고
+        // 파일-폴더 충돌로 건너뛴 하위 경로는 tasks에서도 사전 제외
         let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
-        ensure_destination_dirs(
+        let skipped_dir_prefixes = ensure_destination_dirs(
             &ctx,
             &req,
             &dir_tasks,
@@ -4275,6 +4829,14 @@ pub async fn execute_transfer(
             &mut created_dst_dirs,
         )
         .await?;
+        let tasks = filter_tasks_under_skipped_dirs(
+            &app,
+            tasks,
+            &skipped_dir_prefixes,
+            is_case_insensitive_endpoint(&req.dst),
+            &mut report,
+            &mut dir_protected_counts,
+        );
 
         if tasks.is_empty() {
             if req.move_mode {
@@ -4322,10 +4884,12 @@ pub async fn execute_transfer(
     match outcome {
         Ok(()) => {
             let total_items = report.total_items();
+            let total_deleted = report.deleted_count + report.dir_deleted_count;
+            let total_completed = report.completed_count + report.dir_completed_count;
             let skipped_only = total_items > 0 && report.skipped_count == total_items;
             let result_status = if skipped_only {
                 "skipped_only"
-            } else if report.protected_count > 0 {
+            } else if report.protected_count > 0 || report.cloud_error_count > 0 {
                 "protected"
             } else if report.cloud_delayed_count > 0 {
                 "delayed"
@@ -4340,22 +4904,27 @@ pub async fn execute_transfer(
             };
             emit_stage(&app, end_stage, "작업 종료", &skipped_stages);
 
-            // B4, P11, P16: 파일/폴더 분리 집계, 건너뛰기 자연 문구, 복사(원본 유지·해시 검증 없음) vs 검증 이동(해시/크기 검증 후 원본 정리) 명확 구분
+            // B4, P11, P16, R5-BUG-2 & R5-BUG-10: 파일/폴더 이중 집계 제거 + 업로드 오류 명시
             let summary_msg = if skipped_only {
                 format!(
                     "충돌로 {}개 건너뜀 · 기존 도착 파일 유지 · 새로 전송한 파일 없음",
                     report.skipped_count
                 )
+            } else if report.cloud_error_count > 0 && !verified_move {
+                format!(
+                    "⚠️ 클라우드 업로드 오류 {}건 감지 — 로컬 사본 및 원본을 안전하게 보존했습니다 (리포트를 확인해 주세요)",
+                    report.cloud_error_count
+                )
             } else if verified_move {
                 if report.protected_count > 0 {
                     format!(
                         "검증 이동 완료: {}/{}개 검증·삭제 완료, {}개 원본 안전 보존 (검증 리포트를 확인해 주세요)",
-                        report.deleted_count, total_items, report.protected_count
+                        total_deleted, total_items, report.protected_count
                     )
                 } else if report.skipped_count > 0 {
                     format!(
                         "검증 이동 완료: {}개 검증·삭제 · {}개 건너뜀 (해시/크기 검증 후 원본 정리)",
-                        report.deleted_count, report.skipped_count
+                        total_deleted, report.skipped_count
                     )
                 } else if report.total_files == 0 && report.total_dirs > 0 {
                     format!(
@@ -4382,12 +4951,12 @@ pub async fn execute_transfer(
                 if req.move_mode {
                     format!(
                         "일반 이동 완료: {}개 이동 · {}개 건너뜀 (해시 검증 없음)",
-                        report.completed_count, report.skipped_count
+                        total_completed, report.skipped_count
                     )
                 } else {
                     format!(
                         "복사 완료: {}개 전송 · {}개 건너뜀 (원본 유지 · 해시 검증 없음)",
-                        report.completed_count, report.skipped_count
+                        total_completed, report.skipped_count
                     )
                 }
             } else if !req.move_mode {
@@ -4424,7 +4993,9 @@ pub async fn execute_transfer(
             // BE-1 & P0-2: 취소·실패한 전송에서 기록된 속도 샘플을 되돌려 다음 유휴 한도가 0.25 GB에 고정되지 않도록 차단
             ctrl.set_ewma_speed(ewma_before_run).await;
 
-            let is_cancel = was_cancelled || msg.contains("취소");
+            // R5-BUG-10 (M-3): 파일명에 '취소'가 포함된 실제 오류(예: 계약취소서.pdf 크기 불일치)를
+            // 사용자 취소로 오분류하지 않도록 cancel_flag 또는 정확히 일치하는 취소 센티넬만 인정
+            let is_cancel = was_cancelled || msg == CANCELLED_ERR_MSG;
             if is_cancel {
                 emit_stage(&app, "cancelled", "전송 취소됨", &skipped_stages);
             } else {
@@ -4869,12 +5440,16 @@ mod tests {
         assert_eq!(od_mv_streak, 2);
 
         let (ic_mv_settle, ic_mv_streak) = sync_gate_settle_policy(true, true, "icloud");
-        assert!(ic_mv_settle >= 1.2);
+        assert!(ic_mv_settle >= 3.0, "iCloud overwrite move must settle past stale t=0.02s isUploaded=true");
         assert_eq!(ic_mv_streak, 2);
 
-        let (cp_new_settle, cp_new_streak) = sync_gate_settle_policy(false, false, "onedrive");
-        assert_eq!(cp_new_settle, 0.0);
-        assert_eq!(cp_new_streak, 1);
+        let (cp_od_settle, cp_od_streak) = sync_gate_settle_policy(false, false, "onedrive");
+        assert!(cp_od_settle >= 1.5, "OneDrive copy must settle past optimistic flash");
+        assert_eq!(cp_od_streak, 2);
+
+        let (cp_ow_settle, cp_ow_streak) = sync_gate_settle_policy(false, true, "icloud");
+        assert!(cp_ow_settle >= 2.5, "Overwrite copy must settle past stale pre-overwrite flag");
+        assert_eq!(cp_ow_streak, 2);
     }
 
     #[test]
@@ -4975,10 +5550,160 @@ mod tests {
         });
         assert_eq!(r.total_files, 0, "Empty dir must NOT be counted as a file");
         assert_eq!(r.total_dirs, 1);
+        assert_eq!(r.deleted_count, 0, "Empty dir must NOT increment file deleted_count");
+        assert_eq!(r.completed_count, 0, "Empty dir must NOT increment file completed_count");
+        assert_eq!(r.dir_completed_count, 1);
         assert_eq!(r.dir_deleted_count, 1);
         assert_eq!(r.verified_count, 0, "Empty dir must NOT increment file verified_count");
         assert_eq!(r.hash_verified_count, 0);
         assert_eq!(r.size_verified_count, 0, "Empty dir must NOT increment file size_verified_count");
+    }
+
+    #[test]
+    fn test_r5_bug1_case_insensitive_mode_a_endpoints() {
+        let mk = |prov: &str, fs: &str, bridge: bool| CloudEndpoint {
+            key: prov.into(),
+            provider: prov.into(),
+            label: prov.into(),
+            detail_name: None,
+            fs: fs.into(),
+            is_local_bridge: bridge,
+            local_root: if bridge { Some(fs.into()) } else { None },
+            api_fallback_fs: None,
+        };
+        assert!(!is_case_insensitive_endpoint(&mk("gdrive", "gdrive:", false)));
+        assert!(is_case_insensitive_endpoint(&mk("onedrive", "onedrive:", false)));
+        assert!(is_case_insensitive_endpoint(&mk("icloud", "iclouddrive:", false)));
+        assert!(is_case_insensitive_endpoint(&mk("gdrive", "/mock/gd", true)));
+
+        // OneDrive Mode A에서 Report.txt와 report.txt가 서로 덮어쓰지 않고 자동 분리되어야 함
+        let mut used = HashSet::new();
+        let d1 = filename_fix::deduplicate_dst_path_ex("dest/Report.txt", &mut used, true);
+        let d2 = filename_fix::deduplicate_dst_path_ex("dest/report.txt", &mut used, true);
+        assert_eq!(d1, "dest/Report.txt");
+        assert_eq!(d2, "dest/report_fixed1.txt");
+
+        // 중첩 대소문자 충돌(Sub/A.txt vs sub/a.txt) 분리 + assert_unique_dst_paths 하드 불변식 검증
+        let mut nested_used = HashSet::new();
+        let n1 = filename_fix::deduplicate_dst_path_ex("dest/Sub/A.txt", &mut nested_used, true);
+        let n2 = filename_fix::deduplicate_dst_path_ex("dest/sub/a.txt", &mut nested_used, true);
+        assert_eq!(n1, "dest/Sub/A.txt");
+        assert_eq!(n2, "dest/sub/a_fixed1.txt");
+
+        let colliding_tasks = vec![
+            FileTask {
+                src_rel: "Report.txt".into(),
+                dst_rel: "dest/Report.txt".into(),
+                size: 10,
+                raw_size: 10,
+                origin_dir: None,
+                existed_before: false,
+            },
+            FileTask {
+                src_rel: "report.txt".into(),
+                dst_rel: "dest/report.txt".into(),
+                size: 20,
+                raw_size: 20,
+                origin_dir: None,
+                existed_before: false,
+            },
+        ];
+        assert!(
+            assert_unique_dst_paths(&colliding_tasks, true).is_err(),
+            "Hard invariant MUST reject any two tasks colliding on case-insensitive destination"
+        );
+        assert!(assert_unique_dst_paths(&colliding_tasks, false).is_ok());
+
+        let safe_tasks = vec![
+            colliding_tasks[0].clone(),
+            FileTask {
+                dst_rel: "dest/report_fixed1.txt".into(),
+                ..colliding_tasks[1].clone()
+            },
+        ];
+        assert!(assert_unique_dst_paths(&safe_tasks, true).is_ok());
+
+        // 실제 macOS APFS 로컬 브리지 디렉터리에 이미 'report_fixed1.txt'가 존재할 때
+        // Report.txt + report.txt 배치 충돌 시 자동 분리가 기존 'report_fixed1.txt'를 덮어쓰지 않고
+        // '_fixed2' 빈 슬롯으로 회피하는지 검증
+        let tmp_root = std::env::temp_dir().join(format!(
+            "CloudBridge-TEST-CI-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dest_dir = tmp_root.join("dest");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(dest_dir.join("report_fixed1.txt"), b"PREEXISTING_UNRELATED").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let rclone = crate::rclone::RcloneClient::new().unwrap();
+            rclone.start().await.unwrap();
+            let root_str = tmp_root.to_string_lossy().to_string();
+            let dst_ref = FsRef {
+                fs: &root_str,
+                is_local_bridge: true,
+                case_insensitive: true,
+            };
+            let mut used = HashSet::new();
+            let out1 =
+                find_free_deduped_dst(&rclone, dst_ref, "dest/Report.txt", true, &mut used)
+                    .await
+                    .unwrap();
+            let out2 =
+                find_free_deduped_dst(&rclone, dst_ref, "dest/report.txt", true, &mut used)
+                    .await
+                    .unwrap();
+            rclone.shutdown().await;
+            assert_eq!(out1, "dest/Report.txt");
+            assert_eq!(
+                out2, "dest/report_fixed2.txt",
+                "Auto-dedup MUST skip pre-existing report_fixed1.txt on APFS!"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_r5_bug2_cloud_error_separated_from_delayed_and_completed() {
+        let mut cp = TransferReport::new(false, false, None);
+        cp.push(VerificationItemRecord {
+            src_rel: "CON.txt".into(),
+            dst_rel: "CON.txt".into(),
+            is_dir: false,
+            size: 16,
+            verified: false,
+            method: "클라우드 업로드 오류".into(),
+            hash_algo: None,
+            hash_short: None,
+            source_action: "kept".into(),
+            cloud_sync_state: "error".into(),
+            skipped: false,
+            kept_local_after_evict: true,
+            note: "OneDriveItemError".into(),
+        });
+        assert_eq!(cp.cloud_error_count, 1);
+        assert_eq!(cp.cloud_delayed_count, 0);
+        assert_eq!(cp.completed_count, 0);
+    }
+
+    #[test]
+    fn test_r5_bug10_onedrive_invalid_segments_and_cancel_sentinel() {
+        assert!(is_onedrive_invalid_segment("CON"));
+        assert!(is_onedrive_invalid_segment("con.txt"));
+        assert!(is_onedrive_invalid_segment("NUL"));
+        assert!(is_onedrive_invalid_segment("trailing_dot."));
+        assert!(is_onedrive_invalid_segment("trailing_space "));
+        assert!(is_onedrive_invalid_segment(" leading_space"));
+        assert!(!is_onedrive_invalid_segment("normal_folder"));
+        assert!(!is_onedrive_invalid_segment("계약취소서.pdf"));
+
+        // M-3: 파일명에 '취소'가 들어간 실제 오류 메시지는 취소 센티넬과 구별되어야 함
+        let real_err = "도착 파일 크기가 일치하지 않습니다: 계약취소서.pdf (기대 1.0 MB ≠ 실제 0 B)";
+        assert_ne!(real_err, CANCELLED_ERR_MSG);
     }
 
     #[test]

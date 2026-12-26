@@ -46,6 +46,7 @@ struct DirEntryDto {
     is_hidden: bool,
     is_linked_folder: bool,
     size: u64,
+    mod_time: String,
     status_kind: String, // "folder" | "local" | "cloud" | "api"
     status_label: String,
     status_tooltip: String,
@@ -145,6 +146,9 @@ async fn get_endpoints(
                 } else {
                     format!("{title} (Mode B: Bridge)")
                 };
+                // R5-BUG-4 (C-4): 동일 프로바이더의 복수 로컬 브리지 계정이 감지된 경우
+                // 단일 전역 Mode A 리모트(gdrive:/onedrive:)로 잘못 우회해 다른 계정 파일을 덮어쓰거나 삭제하지 않도록 차단
+                let allow_api_fallback = has_api && !multi;
                 endpoints.push(CloudEndpoint {
                     key: format!("{prov}:bridge:{}", b.name),
                     provider: prov.to_string(),
@@ -153,7 +157,7 @@ async fn get_endpoints(
                     fs: b.root.clone(),
                     is_local_bridge: true,
                     local_root: Some(b.root.clone()),
-                    api_fallback_fs: if has_api {
+                    api_fallback_fs: if allow_api_fallback {
                         Some(remote_fs.to_string())
                     } else {
                         None
@@ -302,6 +306,11 @@ async fn list_directory(
         }
         let is_dir = e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
         let size = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+        let mod_time = e
+            .get("ModTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let rel_path = if clean_remote.is_empty() {
             name.clone()
         } else {
@@ -321,7 +330,16 @@ async fn list_directory(
         if let Some(p) = &full_local {
             local_paths.push(p.clone());
         }
-        visible.push((name, rel_path, is_dir, is_hidden, is_linked_folder, size, full_local));
+        visible.push((
+            name,
+            rel_path,
+            is_dir,
+            is_hidden,
+            is_linked_folder,
+            size,
+            mod_time,
+            full_local,
+        ));
     }
 
     let local_status_map: HashMap<String, bool> = if is_local_bridge && !local_paths.is_empty() {
@@ -332,7 +350,8 @@ async fn list_directory(
 
     let entries = visible
         .into_iter()
-        .map(|(name, rel_path, is_dir, is_hidden, is_linked_folder, size, full_local)| {
+        .map(
+            |(name, rel_path, is_dir, is_hidden, is_linked_folder, size, mod_time, full_local)| {
             // 항목 17: 초보자도 파일이 Mac에 있는지 바로 알 수 있는 상태 용어 + 툴팁
             let (status_kind, status_label, status_tooltip) = if is_dir {
                 if is_linked_folder {
@@ -383,6 +402,7 @@ async fn list_directory(
                 is_hidden,
                 is_linked_folder,
                 size,
+                mod_time,
                 status_kind,
                 status_label,
                 status_tooltip,
@@ -390,7 +410,8 @@ async fn list_directory(
                 fixed_name,
                 fix_reason,
             }
-        })
+        },
+        )
         .collect();
 
     Ok(entries)
@@ -569,6 +590,10 @@ struct ConflictDetail {
     is_dir: bool,
     existing_is_dir: bool,
     overlapping_files: usize,
+    src_size: u64,
+    src_mod_time: String,
+    dst_size: u64,
+    dst_mod_time: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -627,7 +652,10 @@ async fn check_transfer_conflicts(
         security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean_dst_dir);
 
     // BUG-1: 확인 창을 열기 전에 자기 자신/하위 폴더 전송을 즉시 안내
-    let both_local = src.is_local_bridge && dst.is_local_bridge;
+    // R5-BUG-1 (C-1): 로컬 브리지(APFS)뿐 아니라 OneDrive/iCloud Mode A도 대소문자 미구분으로 일관 처리
+    let same_ci = transfer::is_case_insensitive_endpoint(&src)
+        && transfer::is_case_insensitive_endpoint(&dst);
+    let dst_ci = transfer::is_case_insensitive_endpoint(&dst);
     for item in &items {
         if item.is_dir {
             if let Ok(clean_rel) = security::validate_rel_path(&item.rel_path, false) {
@@ -636,7 +664,7 @@ async fn check_transfer_conflicts(
                     &clean_rel,
                     &dst.fs,
                     &clean_dst_dir,
-                    both_local,
+                    same_ci,
                 ) {
                     return Err(
                         "폴더를 자기 자신 또는 자신의 하위 폴더로 전송할 수 없습니다. 다른 폴더나 다른 드라이브를 선택해 주세요."
@@ -653,11 +681,15 @@ async fn check_transfer_conflicts(
         .await
         .unwrap_or_default();
 
-    // R3-BUG-5: 도착지가 macOS APFS 로컬 브리지면 NFC + 대소문자 미구분 키로 충돌을 정확히 감지
+    // R3-BUG-5 & R5-BUG-1: APFS 로컬 브리지 + OneDrive/iCloud Mode A 모두 NFC + 대소문자 미구분 키로 충돌 감지
     let make_conflict_key = |s: &str| -> String {
-        let fixed = filename_fix::fix_segment(s).fixed;
-        let nfc: String = fixed.nfc().collect();
-        if dst.is_local_bridge {
+        let base = if fix_korean_filenames {
+            filename_fix::fix_segment(s).fixed
+        } else {
+            s.to_string()
+        };
+        let nfc: String = base.nfc().collect();
+        if dst_ci {
             nfc.to_lowercase()
         } else {
             nfc
@@ -670,22 +702,28 @@ async fn check_transfer_conflicts(
             sub.to_string()
         };
         let nfc: String = base.nfc().collect();
-        if dst.is_local_bridge {
+        if dst_ci {
             nfc.to_lowercase()
         } else {
             nfc
         }
     };
 
-    // 도착 폴더 내 기존 항목 이름 → (원래 이름, is_dir) 매핑
-    let mut existing_by_fixed: HashMap<String, (String, bool)> = HashMap::new();
-    let mut existing_by_raw: HashMap<String, bool> = HashMap::new();
+    // 도착 폴더 내 기존 항목 이름 → (원래 이름, is_dir, size, mod_time) 매핑
+    let mut existing_by_fixed: HashMap<String, (String, bool, u64, String)> = HashMap::new();
+    let mut existing_by_raw: HashMap<String, (bool, u64, String)> = HashMap::new();
     for e in &existing_entries {
         if let Some(name) = e.get("Name").and_then(|v| v.as_str()) {
             let is_dir = e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false);
-            existing_by_raw.insert(name.to_string(), is_dir);
+            let sz = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+            let mt = e
+                .get("ModTime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            existing_by_raw.insert(name.to_string(), (is_dir, sz, mt.clone()));
             let key = make_conflict_key(name);
-            existing_by_fixed.insert(key, (name.to_string(), is_dir));
+            existing_by_fixed.insert(key, (name.to_string(), is_dir, sz, mt));
         }
     }
 
@@ -697,6 +735,8 @@ async fn check_transfer_conflicts(
     let mut scanned_dirs = 0_usize;
     let mut total_files_estimate = 0_usize;
     let mut total_bytes_estimate = 0_u64;
+    // R5-BUG-10 (M-4): 동일 전송 내 대소문자/한글 보정 중복 분리(_fixed1 등) 결과도 사전 충돌 검사에 반영
+    let mut preflight_used_file_keys: HashSet<String> = HashSet::new();
 
     for item in &items {
         let fix = if fix_korean_filenames {
@@ -708,12 +748,16 @@ async fn check_transfer_conflicts(
                 reasons: Vec::new(),
             }
         };
-        let target_name = fix.fixed.clone();
+        let target_name = if !item.is_dir {
+            filename_fix::deduplicate_dst_path_ex(&fix.fixed, &mut preflight_used_file_keys, dst_ci)
+        } else {
+            fix.fixed.clone()
+        };
         let target_fixed_key = make_conflict_key(&target_name);
 
         let matched_existing = existing_by_raw
             .get(&target_name)
-            .map(|&is_d| (target_name.clone(), is_d))
+            .map(|(is_d, sz, mt)| (target_name.clone(), *is_d, *sz, mt.clone()))
             .or_else(|| existing_by_fixed.get(&target_fixed_key).cloned());
 
         let mut dir_file_count: Option<usize> = None;
@@ -787,7 +831,9 @@ async fn check_transfer_conflicts(
             total_bytes_estimate = total_bytes_estimate.saturating_add(item.size);
         }
 
-        if let Some((existing_name, existing_is_dir)) = matched_existing {
+        if let Some((existing_name, existing_is_dir, existing_size, existing_mod_time)) =
+            matched_existing
+        {
             let mut overlapping_files = 0_usize;
             // BE-3: 출발지·도착지 모두 폴더일 때 내부 겹치는 파일 수를 계산
             if item.is_dir && existing_is_dir && !src_sub_fixed_files.is_empty() {
@@ -828,6 +874,10 @@ async fn check_transfer_conflicts(
                 is_dir: item.is_dir,
                 existing_is_dir,
                 overlapping_files,
+                src_size: item.size,
+                src_mod_time: item.mod_time.clone().unwrap_or_default(),
+                dst_size: existing_size,
+                dst_mod_time: existing_mod_time,
             });
         }
 

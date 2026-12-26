@@ -334,6 +334,7 @@ fn same_fs_root(src_fs: &str, dst_fs: &str, is_local_bridge: bool) -> bool {
 }
 
 /// S-07: 동일 드라이브·동일 경로 자기 덮어쓰기/자기 이동 방지 (NFC 정규화 비교 포함)
+#[allow(dead_code)]
 pub fn is_same_destination(src_fs: &str, src_rel: &str, dst_fs: &str, dst_rel: &str) -> bool {
     is_same_destination_ex(src_fs, src_rel, dst_fs, dst_rel, false)
 }

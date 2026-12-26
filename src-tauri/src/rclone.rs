@@ -108,6 +108,7 @@ impl RcloneInner {
 
     async fn start(&mut self) -> Result<(), String> {
         // S-01: 자격증명을 CLI 인자(--rc-user/--rc-pass) 대신 환경변수로 전달해 ps 목록 노출 차단
+        // R5-BUG-6 (M-5): 기본 1분 job 만료로 인해 Mac 절전·지연 후 job/status 404가 발생하지 않도록 24시간으로 연장
         let child = Command::new(&self.rclone_bin)
             .args([
                 "rcd",
@@ -115,6 +116,8 @@ impl RcloneInner {
                 &format!("127.0.0.1:{}", self.port),
                 "--transfers",
                 "4",
+                "--rc-job-expire-duration",
+                "24h",
             ])
             .env("RCLONE_RC_USER", &self.user)
             .env("RCLONE_RC_PASS", &self.password)

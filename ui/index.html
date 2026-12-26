@@ -13,7 +13,7 @@
   <div class="bg-orb orb-3" aria-hidden="true"></div>
 
   <div class="app-shell">
-    <!-- 상단 헤더 (macOS 오버레이 타이틀바 드래그 영역) -->
+    <!-- 상단 헤더 (macOS 오버레이 타이틀바 드래그 영역, 전 해상도 1줄 유지) -->
     <header class="topbar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
         <div class="brand-icon" aria-hidden="true">
@@ -35,6 +35,36 @@
         </div>
       </div>
 
+      <div class="topbar-drag-spacer" data-tauri-drag-region></div>
+
+      <div class="topbar-actions">
+        <button id="btn-mode-settings" type="button" class="btn btn-soft" aria-expanded="false" aria-controls="mode-drawer" title="클라우드별 API / 로컬 브리지 연결 방식 설정">
+          <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M3.5 6h13M3.5 10h13M3.5 14h13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7.5" cy="6" r="1.8" fill="#ffffff" stroke="currentColor" stroke-width="1.5"/><circle cx="13" cy="10" r="1.8" fill="#ffffff" stroke="currentColor" stroke-width="1.5"/><circle cx="8.5" cy="14" r="1.8" fill="#ffffff" stroke="currentColor" stroke-width="1.5"/></svg>
+          <span>연결 방식</span>
+          <svg class="ico-xs chevron-ico" viewBox="0 0 12 12" fill="none"><path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button id="btn-rescan" type="button" class="btn btn-soft" title="로컬 브리지 및 리모트 재탐색">
+          <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 4v3.5H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="hide-narrow-label">재탐색</span>
+        </button>
+        <button id="btn-wizard" type="button" class="btn btn-primary">
+          <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M10 6.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M15.3 4.7 14 6M6 14l-1.3 1.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span>연결 마법사</span>
+        </button>
+        <div class="ssd-pill" id="ssd-pill" title="Mac SSD 여유 공간">
+          <span class="ssd-dot"></span>
+          <span class="ssd-lbl">SSD 여유</span>
+          <strong id="ssd-free-text">-- GB</strong>
+        </div>
+      </div>
+    </header>
+
+    <!-- #10: 클라우드별 연결 방식 설정 팝오버 (상단 바 588px 점유 해소) -->
+    <section id="mode-drawer" class="mode-drawer glass-card hidden" role="region" aria-label="클라우드별 연결 방식 설정">
+      <div class="mode-drawer-head">
+        <span class="mode-drawer-title">클라우드별 연결 방식 (API 직접 전송 / Mac 로컬 브리지)</span>
+        <button id="btn-close-mode-drawer" type="button" class="btn-icon-xs" aria-label="연결 방식 패널 닫기" title="닫기">✕</button>
+      </div>
       <div class="mode-strip">
         <div class="mode-chip">
           <span class="mode-name">Google</span>
@@ -64,28 +94,12 @@
           <span class="mode-active-tag" id="mode-tag-icloud" title="현재 실제 적용된 iCloud 연동 모드"></span>
         </div>
       </div>
+    </section>
 
-      <div class="topbar-actions">
-        <button id="btn-rescan" class="btn btn-soft" title="로컬 브리지 및 리모트 재탐색">
-          <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 4v3.5H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>재탐색</span>
-        </button>
-        <button id="btn-wizard" class="btn btn-primary">
-          <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M10 6.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M15.3 4.7 14 6M6 14l-1.3 1.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-          <span>클라우드 연결 마법사</span>
-        </button>
-        <div class="ssd-pill" id="ssd-pill" title="Mac SSD 여유 공간">
-          <span class="ssd-dot"></span>
-          <span>SSD 여유</span>
-          <strong id="ssd-free-text">-- GB</strong>
-        </div>
-      </div>
-    </header>
-
-    <!-- 디스크 가드 & Sync Gate 리본 (창 너비에 맞춰 자동 축소/줄바꿈 + 가로 스크롤 대비) -->
+    <!-- 전송 옵션 & 자동 최적화 리본 -->
     <section class="guard-ribbon glass-card">
       <div class="guard-controls">
-        <label class="toggle-item" title="이동 시 바로 삭제하지 않고 복사 → 크기·해시 검증 → (로컬 브리지 Sync Gate) 통과 후에만 원본을 안전하게 삭제합니다">
+        <label class="toggle-item" title="이동 시 바로 삭제하지 않고 복사 → 크기·해시 검증 → (로컬 브리지 클라우드 반영 확인) 통과 후에만 원본을 안전하게 삭제합니다">
           <input type="checkbox" id="chk-verify-move" checked />
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
           <span>무결성 검증 이동</span>
@@ -99,7 +113,9 @@
 
         <div class="popover-anchor">
           <button id="btn-more-options" type="button" class="btn btn-chip" aria-expanded="false" aria-controls="more-options-popover">
-            ⚙️ 추가 옵션 ▾
+            <svg class="ico-sm" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.4" fill="#f0f9ff" stroke="currentColor" stroke-width="1.3"/><circle cx="10.5" cy="8" r="1.4" fill="#f0f9ff" stroke="currentColor" stroke-width="1.3"/><circle cx="6.5" cy="11.5" r="1.4" fill="#f0f9ff" stroke="currentColor" stroke-width="1.3"/></svg>
+            <span>추가 옵션</span>
+            <svg class="ico-xs chevron-ico" viewBox="0 0 12 12" fill="none"><path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
         </div>
       </div>
@@ -107,13 +123,13 @@
       <div class="guard-divider" aria-hidden="true"></div>
 
       <div class="guard-status">
-        <div class="auto-guard-pill" id="auto-guard-pill" title="Mac SSD 여유·전체 용량, 실측 인터넷 속도(EWMA), 전송 파일 규모를 수식으로 실시간 계산해 최대 배치 한도와 SSD 최소 여유를 자동 최적화합니다.">
-          <span class="ag-tag">✨ 자동 최적화</span>
+        <div class="auto-guard-pill" id="auto-guard-pill" title="Mac SSD 여유·전체 용량과 전송 속도를 계산해 1회 전송 묶음 크기와 SSD 최소 여유 공간을 자동으로 조절합니다.">
+          <span class="ag-tag">자동 최적화</span>
           <span class="ag-metric hidden" id="ag-selected-wrap">선택 <strong id="ag-selected">0 B</strong></span>
           <span class="ag-sep hidden" id="ag-selected-sep">·</span>
-          <span class="ag-metric">최대 배치 한도 <strong id="ag-batch">-- GB</strong></span>
+          <span class="ag-metric">1회 한도 <strong id="ag-batch">-- GB</strong></span>
           <span class="ag-sep">·</span>
-          <span class="ag-metric">최소여유 <strong id="ag-reserve">-- GB</strong></span>
+          <span class="ag-metric">최소 여유 <strong id="ag-reserve">-- GB</strong></span>
           <span class="ag-speed hidden" id="ag-speed"></span>
         </div>
 
@@ -124,42 +140,45 @@
       </div>
     </section>
 
-    <!-- P4 & P10: 추가 옵션 인라인 드로어 (추가 옵션 버튼 바로 아래에 펼쳐져 왼쪽 검색·새 폴더·파일 목록을 전혀 가리지 않음) -->
+    <!-- #7: 추가 옵션 인라인 드로어 (바깥 클릭으로 갑자기 닫히지 않아 파일 목록 54px 점프 방지, 명시적 닫기/버튼/Esc로 제어) -->
     <section id="more-options-popover" class="options-popover glass-card hidden" role="region" aria-label="추가 옵션">
-      <label class="toggle-item" title="Mac 여유 공간보다 큰 파일은 로컬을 거치지 않고 클라우드 API로 직접 전송합니다">
-        <input type="checkbox" id="chk-fallback" checked />
-        <span class="toggle-track"><span class="toggle-thumb"></span></span>
-        <span>아주 큰 파일은 API로 바로 전송</span>
-      </label>
-      <label class="toggle-item" title="iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac 로컬 사본을 비웁니다. 클라우드 원본은 유지되며, 기본값은 꺼짐입니다.">
-        <input type="checkbox" id="chk-force-evict" />
-        <span class="toggle-track"><span class="toggle-thumb"></span></span>
-        <span>Mac에 받아둔 파일도 전송 후 비우기</span>
-      </label>
-      <label class="toggle-item" title="점(.)으로 시작하는 숨김 파일도 목록에 표시합니다. 기본값은 꺼짐입니다.">
-        <input type="checkbox" id="chk-show-hidden" />
-        <span class="toggle-track"><span class="toggle-thumb"></span></span>
-        <span>숨김 파일 보기</span>
-      </label>
+      <div class="options-popover-items">
+        <label class="toggle-item" title="Mac 여유 공간보다 큰 파일은 로컬을 거치지 않고 클라우드 API로 직접 전송합니다">
+          <input type="checkbox" id="chk-fallback" checked />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+          <span>아주 큰 파일은 API로 바로 전송</span>
+        </label>
+        <label class="toggle-item" title="iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac 로컬 사본을 비웁니다. 클라우드 원본은 유지되며, 기본값은 꺼짐입니다.">
+          <input type="checkbox" id="chk-force-evict" />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+          <span>Mac에 받아둔 파일도 전송 후 비우기</span>
+        </label>
+        <label class="toggle-item" title="점(.)으로 시작하는 숨김 파일도 목록에 표시합니다. 기본값은 꺼짐입니다.">
+          <input type="checkbox" id="chk-show-hidden" />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+          <span>숨김 파일 보기</span>
+        </label>
+      </div>
+      <button id="btn-close-more-options" type="button" class="btn-icon-xs" aria-label="추가 옵션 닫기" title="추가 옵션 접기 (Esc)">✕</button>
     </section>
 
     <!-- 메인 듀얼 팬 + 중앙 전송 컨트롤 -->
     <main class="workspace">
       <!-- 좌측 드라이브 팬 -->
-      <section class="pane glass-card" id="pane-left">
+      <section class="pane glass-card" id="pane-left" data-side="left">
         <div class="pane-header">
           <div class="pane-title-row">
-            <span class="pane-badge left">LEFT</span>
+            <span class="pane-dot left" aria-hidden="true"></span>
             <select id="left-endpoint" class="endpoint-select" aria-label="좌측 드라이브 선택"></select>
           </div>
           <div class="pane-tools">
-            <button id="left-up" class="btn-icon" title="상위 폴더">
+            <button id="left-up" type="button" class="btn-icon" title="상위 폴더 (⌘↑ / Backspace)" aria-label="좌측 상위 폴더">
               <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M10 15V5m0 0-4 4m4-4 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <button id="left-refresh" class="btn-icon" title="새로고침">
+            <button id="left-refresh" type="button" class="btn-icon" title="새로고침" aria-label="좌측 새로고침">
               <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 4v3.5H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <button id="left-finder" class="btn btn-chip" title="로컬 브리지 폴더를 Finder에서 열기">Finder</button>
+            <button id="left-finder" type="button" class="btn btn-chip" title="로컬 브리지 폴더를 Finder에서 열기">Finder</button>
           </div>
         </div>
 
@@ -168,30 +187,43 @@
         </div>
         <div class="pane-action-bar">
           <div class="pane-crud-bar">
-            <button id="left-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
+            <button id="left-mkdir" type="button" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
           </div>
-          <input type="search" id="left-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+          <input type="search" id="left-filter" class="filter-input" placeholder="이 폴더 검색 (⌘F)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="pane-lock-banner hidden" id="left-lock-banner" role="status">
+          <svg class="ico-xs" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.3a2.5 2.5 0 0 1 5 0V7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span>전송 중 안전을 위해 폴더 탐색이 잠겼습니다</span>
         </div>
         <div class="pane-notice hidden" id="left-pane-notice" role="status" aria-live="polite"></div>
 
         <div class="file-list-wrap">
-          <div class="file-list-head">
+          <div class="file-list-head" id="left-list-head">
             <label class="cb-wrap">
-              <input type="checkbox" id="left-select-all" />
+              <input type="checkbox" id="left-select-all" aria-label="좌측 현재 목록 전체 선택" />
               <span class="cb-box"></span>
             </label>
-            <span class="col-name">이름</span>
-            <span class="col-size">크기</span>
-            <span class="col-status">상태</span>
+            <button type="button" class="col-sort-btn col-name active" data-sort="name" title="이름순 정렬"><span>이름</span><span class="sort-ind">▲</span></button>
+            <button type="button" class="col-sort-btn col-mtime" data-sort="mod_time" title="수정일순 정렬"><span>수정일</span><span class="sort-ind"></span></button>
+            <button type="button" class="col-sort-btn col-size" data-sort="size" title="크기순 정렬"><span>크기</span><span class="sort-ind"></span></button>
+            <button type="button" class="col-sort-btn col-status" data-sort="status" title="상태순 정렬"><span>상태</span><span class="sort-ind"></span></button>
           </div>
-          <div class="file-list" id="left-list"></div>
+          <div class="file-list" id="left-list" tabindex="0" role="listbox" aria-label="좌측 드라이브 파일 목록" aria-multiselectable="true"></div>
         </div>
 
         <div class="pane-footer">
-          <span id="left-summary">항목 0개</span>
+          <span id="left-summary" class="pane-summary-text">항목 0개</span>
           <div class="pane-footer-right">
+            <button id="left-clear-hidden" class="btn-mini btn-mini-warn hidden" type="button" title="검색 필터로 숨겨진 선택 항목을 해제합니다">숨김 해제</button>
             <button id="left-calc-size" class="btn-mini hidden" type="button" title="선택한 폴더의 총 용량을 계산합니다">용량 계산</button>
             <span id="left-selected-info" class="sel-pill">선택 없음</span>
+          </div>
+        </div>
+
+        <div class="drop-overlay hidden" id="left-drop-overlay" aria-hidden="true">
+          <div class="drop-overlay-box">
+            <svg class="ico-lg" viewBox="0 0 24 24" fill="none"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 17v1.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V17" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="left-drop-label">놓아서 이 폴더로 복사</span>
           </div>
         </div>
       </section>
@@ -201,11 +233,11 @@
         <div class="rail-dir-hint hidden" id="rail-dir-hint" aria-live="polite"></div>
         <div class="rail-group" id="rail-group-l2r">
           <span class="rail-label">좌 → 우</span>
-          <button id="btn-l2r-copy" class="rail-btn rail-copy" title="좌측에서 우측으로 복사">
+          <button id="btn-l2r-copy" type="button" class="rail-btn rail-copy" title="좌측에서 우측으로 복사">
             <span>복사</span>
             <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M5 10h10m0 0-3.5-3.5M15 10l-3.5 3.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <button id="btn-l2r-move" class="rail-btn rail-move" title="좌측에서 우측으로 이동">
+          <button id="btn-l2r-move" type="button" class="rail-btn rail-move" title="좌측에서 우측으로 이동 (원본 정리 포함)">
             <span>이동</span>
             <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M5 10h10m0 0-3.5-3.5M15 10l-3.5 3.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
@@ -215,37 +247,37 @@
 
         <div class="rail-group" id="rail-group-r2l">
           <span class="rail-label">우 → 좌</span>
-          <button id="btn-r2l-copy" class="rail-btn rail-copy" title="우측에서 좌측으로 복사">
+          <button id="btn-r2l-copy" type="button" class="rail-btn rail-copy" title="우측에서 좌측으로 복사">
             <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M15 10H5m0 0 3.5-3.5M5 10l3.5 3.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>복사</span>
           </button>
-          <button id="btn-r2l-move" class="rail-btn rail-move" title="우측에서 좌측으로 이동">
+          <button id="btn-r2l-move" type="button" class="rail-btn rail-move" title="우측에서 좌측으로 이동 (원본 정리 포함)">
             <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M15 10H5m0 0 3.5-3.5M5 10l3.5 3.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>이동</span>
           </button>
         </div>
 
-        <button id="btn-cancel" class="rail-btn rail-cancel" disabled title="진행 중인 전송 취소">
+        <button id="btn-cancel" type="button" class="rail-btn rail-cancel" disabled title="진행 중인 전송 취소">
           <svg class="ico" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.7"/><path d="M7.5 7.5l5 5m0-5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
           <span>취소</span>
         </button>
       </aside>
 
       <!-- 우측 드라이브 팬 -->
-      <section class="pane glass-card" id="pane-right">
+      <section class="pane glass-card" id="pane-right" data-side="right">
         <div class="pane-header">
           <div class="pane-title-row">
-            <span class="pane-badge right">RIGHT</span>
+            <span class="pane-dot right" aria-hidden="true"></span>
             <select id="right-endpoint" class="endpoint-select" aria-label="우측 드라이브 선택"></select>
           </div>
           <div class="pane-tools">
-            <button id="right-up" class="btn-icon" title="상위 폴더">
+            <button id="right-up" type="button" class="btn-icon" title="상위 폴더 (⌘↑ / Backspace)" aria-label="우측 상위 폴더">
               <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M10 15V5m0 0-4 4m4-4 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <button id="right-refresh" class="btn-icon" title="새로고침">
+            <button id="right-refresh" type="button" class="btn-icon" title="새로고침" aria-label="우측 새로고침">
               <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 4v3.5H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <button id="right-finder" class="btn btn-chip" title="로컬 브리지 폴더를 Finder에서 열기">Finder</button>
+            <button id="right-finder" type="button" class="btn btn-chip" title="로컬 브리지 폴더를 Finder에서 열기">Finder</button>
           </div>
         </div>
 
@@ -254,37 +286,53 @@
         </div>
         <div class="pane-action-bar">
           <div class="pane-crud-bar">
-            <button id="right-mkdir" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
+            <button id="right-mkdir" type="button" class="btn-mini" title="현재 폴더에 새 폴더 만들기">+ 새 폴더</button>
           </div>
-          <input type="search" id="right-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+          <input type="search" id="right-filter" class="filter-input" placeholder="이 폴더 검색 (⌘F)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="pane-lock-banner hidden" id="right-lock-banner" role="status">
+          <svg class="ico-xs" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.3a2.5 2.5 0 0 1 5 0V7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span>전송 중 안전을 위해 폴더 탐색이 잠겼습니다</span>
         </div>
         <div class="pane-notice hidden" id="right-pane-notice" role="status" aria-live="polite"></div>
 
         <div class="file-list-wrap">
-          <div class="file-list-head">
+          <div class="file-list-head" id="right-list-head">
             <label class="cb-wrap">
-              <input type="checkbox" id="right-select-all" />
+              <input type="checkbox" id="right-select-all" aria-label="우측 현재 목록 전체 선택" />
               <span class="cb-box"></span>
             </label>
-            <span class="col-name">이름</span>
-            <span class="col-size">크기</span>
-            <span class="col-status">상태</span>
+            <button type="button" class="col-sort-btn col-name active" data-sort="name" title="이름순 정렬"><span>이름</span><span class="sort-ind">▲</span></button>
+            <button type="button" class="col-sort-btn col-mtime" data-sort="mod_time" title="수정일순 정렬"><span>수정일</span><span class="sort-ind"></span></button>
+            <button type="button" class="col-sort-btn col-size" data-sort="size" title="크기순 정렬"><span>크기</span><span class="sort-ind"></span></button>
+            <button type="button" class="col-sort-btn col-status" data-sort="status" title="상태순 정렬"><span>상태</span><span class="sort-ind"></span></button>
           </div>
-          <div class="file-list" id="right-list"></div>
+          <div class="file-list" id="right-list" tabindex="0" role="listbox" aria-label="우측 드라이브 파일 목록" aria-multiselectable="true"></div>
         </div>
 
         <div class="pane-footer">
-          <span id="right-summary">항목 0개</span>
+          <span id="right-summary" class="pane-summary-text">항목 0개</span>
           <div class="pane-footer-right">
+            <button id="right-clear-hidden" class="btn-mini btn-mini-warn hidden" type="button" title="검색 필터로 숨겨진 선택 항목을 해제합니다">숨김 해제</button>
             <button id="right-calc-size" class="btn-mini hidden" type="button" title="선택한 폴더의 총 용량을 계산합니다">용량 계산</button>
             <span id="right-selected-info" class="sel-pill">선택 없음</span>
+          </div>
+        </div>
+
+        <div class="drop-overlay hidden" id="right-drop-overlay" aria-hidden="true">
+          <div class="drop-overlay-box">
+            <svg class="ico-lg" viewBox="0 0 24 24" fill="none"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 17v1.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V17" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="right-drop-label">놓아서 이 폴더로 복사</span>
           </div>
         </div>
       </section>
     </main>
 
-    <!-- 하단 전송 진행률 및 활동 로그 독 -->
-    <footer class="bottom-dock glass-card">
+    <!-- 하단 전송 진행률 및 접이식·크기조절 활동 로그 독 (#4, #11, #16) -->
+    <footer class="bottom-dock glass-card log-collapsed" id="bottom-dock">
+      <div class="dock-resize-handle" id="dock-resize-handle" title="위아래로 드래그하여 로그 영역 높이 조절" aria-hidden="true">
+        <span class="dock-resize-grip"></span>
+      </div>
       <div class="stage-row">
         <div class="stage-stepper" id="stage-stepper" aria-label="4단계 전송 및 검증 진행 상태">
           <span class="stage-chip" data-stage="copy" data-base-label="① 복사">① 복사</span>
@@ -296,9 +344,14 @@
           <span class="stage-chip" data-stage="commit" data-base-label="④ 원본 정리">④ 원본 정리</span>
         </div>
         <div class="stage-row-right">
-          <span class="transfer-route-pill hidden" id="transfer-route-pill" title="현재 진행 중인 전송의 출발지 → 도착지 고정 경로"></span>
-          <button id="btn-open-report" class="btn btn-chip report-trigger hidden" title="최근 전송의 파일별 검증 결과를 자세히 확인합니다">
-            📋 검증 리포트
+          <div class="transfer-route-pill hidden" id="transfer-route-pill" title="현재 진행 중인 전송의 출발지 → 도착지 고정 경로">
+            <span class="route-src" id="route-src-text"></span>
+            <span class="route-arrow">→</span>
+            <span class="route-dst" id="route-dst-text"></span>
+          </div>
+          <button id="btn-open-report" type="button" class="btn btn-chip report-trigger hidden" title="최근 전송의 파일별 검증 결과를 자세히 확인합니다">
+            <svg class="ico-sm" viewBox="0 0 16 16" fill="none"><rect x="3" y="2.2" width="10" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 6h5M5.5 8.8h5M5.5 11.4h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            <span id="btn-open-report-text">검증 리포트</span>
           </button>
         </div>
       </div>
@@ -306,65 +359,86 @@
         <div class="progress-bar-wrap">
           <div class="progress-fill" id="progress-fill"></div>
         </div>
+        <span class="progress-metrics hidden" id="progress-metrics"></span>
         <span class="status-text" id="status-text">대기 중</span>
-        <button id="btn-copy-log" class="btn-text">로그 복사</button>
-        <button id="btn-clear-log" class="btn-text">로그 비우기</button>
+        <div class="dock-log-actions">
+          <button id="btn-toggle-log" type="button" class="btn-text btn-log-toggle" aria-expanded="false" aria-controls="log-console">
+            <span>로그</span>
+            <span class="log-count-badge hidden" id="log-count-badge">0</span>
+            <span class="log-toggle-arrow" id="log-toggle-arrow">▾</span>
+          </button>
+          <button id="btn-copy-log" type="button" class="btn-text log-only-action">복사</button>
+          <button id="btn-clear-log" type="button" class="btn-text log-only-action">비우기</button>
+        </div>
       </div>
       <div class="log-console" id="log-console" role="log" aria-live="polite"></div>
     </footer>
   </div>
 
-  <!-- ⚙️ 클라우드 연결 마법사 모달 -->
+  <!-- 클라우드 연결 마법사 모달 -->
   <div class="modal-backdrop hidden" id="wizard-backdrop" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
     <div class="wizard-modal glass-card">
       <div class="wizard-header">
         <div>
           <h2 id="wizard-title">클라우드 연결 마법사</h2>
-          <p class="wizard-sub" id="wizard-cfg-path">Rclone 설정 파일: 확인 중...</p>
+          <p class="wizard-sub" id="wizard-subtitle">사용할 클라우드를 선택해 연결하거나 연결 상태를 점검할 수 있습니다.</p>
         </div>
         <div class="wizard-head-actions">
-          <button id="wiz-refresh" class="btn btn-soft">🔄 상태 새로고침</button>
-          <button id="wiz-close-x" class="btn-icon" aria-label="닫기">✕</button>
+          <button id="wiz-refresh" type="button" class="btn btn-soft">
+            <svg class="ico" viewBox="0 0 20 20" fill="none"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 4v3.5H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>상태 새로고침</span>
+          </button>
+          <button id="wiz-close-x" type="button" class="btn-icon" aria-label="닫기" title="닫기 (Esc)">✕</button>
         </div>
       </div>
 
-      <!-- 1. 실시간 연결 상태 대시보드 -->
+      <!-- 1. 실시간 연결 상태 대시보드 (클릭 시 아래 탭 전환) -->
       <div class="wiz-dashboard" id="wiz-dashboard"></div>
 
       <!-- 2. 클라우드별 설정 탭 -->
       <div class="wiz-tabs">
-        <button class="wiz-tab active" data-tab="gdrive">Google Drive</button>
-        <button class="wiz-tab" data-tab="onedrive">OneDrive</button>
-        <button class="wiz-tab" data-tab="icloud">iCloud Drive</button>
+        <button type="button" class="wiz-tab active" data-tab="gdrive">Google Drive</button>
+        <button type="button" class="wiz-tab" data-tab="onedrive">OneDrive</button>
+        <button type="button" class="wiz-tab" data-tab="icloud">iCloud Drive</button>
       </div>
 
       <div class="wiz-body">
         <!-- Tab 1: Google Drive -->
         <div class="wiz-panel active" id="wiz-panel-gdrive">
           <div class="wiz-card">
-            <h3>Mode A (API) — 원클릭 Google Drive 연결 <span class="tag-rec">권장</span></h3>
+            <h3>API 직접 연결 (Mode A) <span class="tag-rec">권장</span></h3>
             <p class="wiz-desc">
-              복잡한 터미널 질문 없이 <strong>브라우저 Google OAuth 로그인</strong>만으로 <code>gdrive:</code> 리모트를 바로 연결합니다.
-              공용 Client ID는 2027년 4월부터 속도 제한이 강화되므로, 개인 Google Cloud Client ID가 있으면 아래 선택 칸에 함께 등록할 수 있습니다.
+              브라우저에서 <strong>Google 계정 로그인</strong>만 완료하면 Mac 저장 공간을 쓰지 않고 <code>gdrive:</code>로 바로 연결됩니다.
             </p>
-            <div class="form-grid">
-              <label class="field">
-                <span>Client ID (선택)</span>
-                <input type="text" id="wiz-gd-cid" placeholder="비워두면 rclone 공용 ID 사용" />
-              </label>
-              <label class="field">
-                <span>Client Secret (선택)</span>
-                <input type="password" id="wiz-gd-csec" placeholder="개인 Client Secret" />
-              </label>
-            </div>
             <div class="wiz-btn-row">
-              <button id="wiz-btn-gdrive" class="btn btn-primary">🌐 Google Drive 원클릭 API 연결</button>
-              <button id="wiz-btn-gd-guide" class="btn btn-soft">📖 개인 Client ID 발급 안내</button>
+              <button id="wiz-btn-gdrive" type="button" class="btn btn-primary">
+                <svg class="ico" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 10h13M10 3a10.5 10.5 0 0 1 0 14M10 3a10.5 10.5 0 0 0 0 14" stroke="currentColor" stroke-width="1.4"/></svg>
+                <span>Google Drive 원클릭 연결</span>
+              </button>
             </div>
+            <details class="wiz-advanced">
+              <summary>고급 설정: 개인 Google Cloud Client ID 직접 입력 (선택)</summary>
+              <p class="wiz-desc wiz-adv-desc">
+                공용 Client ID는 2027년 4월부터 속도 제한이 강화될 수 있습니다. 개인 Google Cloud Client ID를 발급받으셨다면 아래에 함께 등록할 수 있습니다.
+              </p>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Client ID (선택)</span>
+                  <input type="text" id="wiz-gd-cid" placeholder="비워두면 기본 공용 ID 사용" />
+                </label>
+                <label class="field">
+                  <span>Client Secret (선택)</span>
+                  <input type="password" id="wiz-gd-csec" placeholder="개인 Client Secret" />
+                </label>
+              </div>
+              <div class="wiz-btn-row">
+                <button id="wiz-btn-gd-guide" type="button" class="btn btn-soft">개인 Client ID 발급 안내</button>
+              </div>
+            </details>
           </div>
 
           <div class="wiz-card subtle">
-            <h3>Mode B (로컬 브리지) — Google Drive for Desktop</h3>
+            <h3>로컬 브리지 (Mode B) — Google Drive for Desktop</h3>
             <p class="wiz-desc" id="wiz-gd-bridge-info">확인 중...</p>
           </div>
         </div>
@@ -372,26 +446,29 @@
         <!-- Tab 2: OneDrive -->
         <div class="wiz-panel" id="wiz-panel-onedrive">
           <div class="wiz-card">
-            <h3>옵션 1. 개인 계정 — Mode A (API 직접 연결)</h3>
+            <h3>옵션 1. 개인 계정 — API 직접 연결 (Mode A)</h3>
             <p class="wiz-desc">
               개인 Microsoft 계정(outlook.com, hotmail.com 등)은 브라우저 OAuth 로그인만으로 SSD 용량 부담 없이 직접 전송할 수 있습니다.
             </p>
             <div class="wiz-btn-row">
-              <button id="wiz-btn-onedrive" class="btn btn-primary">🌐 OneDrive 개인 계정 API 연결</button>
+              <button id="wiz-btn-onedrive" type="button" class="btn btn-primary">
+                <svg class="ico" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 10h13M10 3a10.5 10.5 0 0 1 0 14M10 3a10.5 10.5 0 0 0 0 14" stroke="currentColor" stroke-width="1.4"/></svg>
+                <span>OneDrive 개인 계정 연결</span>
+              </button>
             </div>
           </div>
 
           <div class="wiz-card subtle">
-            <h3>옵션 2. 학교 / 기업 계정 — Mode B (로컬 브리지) <span class="tag-rec">권장</span></h3>
+            <h3>옵션 2. 학교 / 기업 계정 — 로컬 브리지 (Mode B) <span class="tag-rec">권장</span></h3>
             <p class="wiz-desc">
               학교·기업 Microsoft 365 계정은 조직 정책상 OAuth가 '관리자 승인 필요'로 차단될 수 있습니다.
               macOS용 OneDrive 앱에 로그인하면 <code>~/Library/CloudStorage/OneDrive-*</code> 로컬 브리지로 안전하게 연동됩니다.
             </p>
             <p class="wiz-status-box" id="wiz-od-bridge-info">확인 중...</p>
             <div class="wiz-btn-row">
-              <button id="wiz-btn-od-rescan" class="btn btn-soft">🔄 다시 탐색</button>
-              <button id="wiz-btn-od-finder" class="btn btn-soft">📂 CloudStorage 열기</button>
-              <button id="wiz-btn-od-dl" class="btn btn-soft">⬇️ OneDrive for Mac 안내</button>
+              <button id="wiz-btn-od-rescan" type="button" class="btn btn-soft">다시 탐색</button>
+              <button id="wiz-btn-od-finder" type="button" class="btn btn-soft">CloudStorage 열기</button>
+              <button id="wiz-btn-od-dl" type="button" class="btn btn-soft">OneDrive for Mac 안내</button>
             </div>
           </div>
         </div>
@@ -399,20 +476,20 @@
         <!-- Tab 3: iCloud Drive -->
         <div class="wiz-panel" id="wiz-panel-icloud">
           <div class="wiz-card">
-            <h3>Mode B (로컬 브리지) — macOS 기본 iCloud Drive <span class="tag-rec">권장</span></h3>
+            <h3>로컬 브리지 (Mode B) — macOS 기본 iCloud Drive <span class="tag-rec">권장</span></h3>
             <p class="wiz-status-box" id="wiz-ic-bridge-info">확인 중...</p>
             <p class="wiz-desc">
-              <strong>권장 설정:</strong> macOS <strong>시스템 설정 → Apple 계정 → iCloud → Mac 저장 공간 최적화</strong>를 켜 두면 대용량 전송 시 <code>NSFileManager.evictUbiquitousItem</code> 캐시 비우기가 정상 동작합니다.
+              <strong>권장 설정:</strong> macOS <strong>시스템 설정 → Apple 계정 → iCloud → Mac 저장 공간 최적화</strong>를 켜 두면 대용량 전송 시 로컬 사본 비우기가 정상 동작합니다.
             </p>
             <div class="wiz-btn-row">
-              <button id="wiz-btn-ic-settings" class="btn btn-primary">⚙️ iCloud 시스템 설정 열기</button>
-              <button id="wiz-btn-ic-finder" class="btn btn-soft">📂 iCloud Drive 열기</button>
-              <button id="wiz-btn-ic-rescan" class="btn btn-soft">🔄 다시 탐색</button>
+              <button id="wiz-btn-ic-settings" type="button" class="btn btn-primary">iCloud 시스템 설정 열기</button>
+              <button id="wiz-btn-ic-finder" type="button" class="btn btn-soft">iCloud Drive 열기</button>
+              <button id="wiz-btn-ic-rescan" type="button" class="btn btn-soft">다시 탐색</button>
             </div>
           </div>
 
           <div class="wiz-card subtle">
-            <h3>(선택) Mode A — iCloud Drive API (<code>iclouddrive:</code>)</h3>
+            <h3>(선택) API 직접 연결 — iCloud Drive (<code>iclouddrive:</code>)</h3>
             <p class="wiz-desc">
               Apple 보안 정책상 세션 쿠키 만료 시 재인증이 필요할 수 있어 macOS에서는 Mode B를 권장합니다. 필요 시 아래에서 Apple ID·비밀번호·2FA로 연동할 수 있습니다.
             </p>
@@ -427,7 +504,7 @@
               </label>
             </div>
             <div class="wiz-btn-row">
-              <button id="wiz-btn-ic-api" class="btn btn-soft">🔐 iCloud Mode A 연결 (2FA 지원)</button>
+              <button id="wiz-btn-ic-api" type="button" class="btn btn-soft">iCloud API 연결 (2FA 지원)</button>
             </div>
 
             <!-- 2FA 단계 입력 박스 -->
@@ -435,29 +512,30 @@
               <p class="tfa-help" id="wiz-ic-2fa-help">Apple 2단계 인증 코드(6자리)를 입력해 주세요.</p>
               <div class="tfa-row">
                 <input type="text" id="wiz-ic-2fa-input" placeholder="6자리 인증 코드" />
-                <button id="wiz-btn-ic-2fa-submit" class="btn btn-primary">인증 확인</button>
-                <button id="wiz-btn-ic-2fa-cancel" class="btn btn-soft">취소</button>
+                <button id="wiz-btn-ic-2fa-submit" type="button" class="btn btn-primary">인증 확인</button>
+                <button id="wiz-btn-ic-2fa-cancel" type="button" class="btn btn-soft">취소</button>
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 3. 마법사 로그 & 하단 버튼 -->
-      <div class="wiz-log" id="wiz-log"></div>
+      <!-- 3. 마법사 로그 (로그 발생 전에는 숨겨 본문 공간 확보) & 하단 버튼 -->
+      <div class="wiz-log is-empty" id="wiz-log"></div>
 
       <div class="wiz-footer">
         <div class="wiz-foot-left">
-          <button id="wiz-btn-test" class="btn btn-soft">🧪 읽기 전용 테스트</button>
-          <button id="wiz-btn-write-test" class="btn btn-soft" title="각 클라우드에 임시 더미를 쓰고 업로드·삭제까지 확인 후 자동 정리합니다">✍️ 쓰기 확인</button>
-          <button id="wiz-btn-cancel" class="btn btn-danger" disabled>⛔ 취소</button>
+          <button id="wiz-btn-test" type="button" class="btn btn-soft">읽기 테스트</button>
+          <button id="wiz-btn-write-test" type="button" class="btn btn-soft" title="각 클라우드에 임시 더미를 쓰고 업로드·삭제까지 확인 후 자동 정리합니다">쓰기 확인</button>
+          <button id="wiz-btn-cancel" type="button" class="btn btn-danger" disabled>취소</button>
+          <span class="wiz-cfg-meta" id="wizard-cfg-path" title="Rclone 설정 파일 경로"></span>
         </div>
-        <button id="wiz-btn-close" class="btn btn-primary">닫기 (메인 화면 반영)</button>
+        <button id="wiz-btn-close" type="button" class="btn btn-primary">닫기 (메인 화면 반영)</button>
       </div>
     </div>
   </div>
 
-  <!-- 📋 무결성 검증 리포트 모달 -->
+  <!-- 무결성 검증 / 전송 결과 리포트 모달 -->
   <div class="modal-backdrop hidden" id="report-backdrop" role="dialog" aria-modal="true" aria-labelledby="report-title">
     <div class="report-modal glass-card">
       <div class="wizard-header">
@@ -465,16 +543,16 @@
           <h2 id="report-title">전송 결과 리포트</h2>
           <p class="wizard-sub" id="report-subtitle">각 파일의 전송·반영 및 원본 처리 결과를 한눈에 확인합니다.</p>
         </div>
-        <button id="report-close-x" class="btn-icon" aria-label="닫기">✕</button>
+        <button id="report-close-x" type="button" class="btn-icon" aria-label="닫기" title="닫기 (Esc)">✕</button>
       </div>
 
       <div class="report-summary-grid" id="report-summary-grid"></div>
 
       <div class="report-toolbar">
         <div class="wiz-tabs" id="report-filter-tabs">
-          <button class="wiz-tab active" data-rfilter="all">전체</button>
-          <button class="wiz-tab" data-rfilter="verified">✅ 전송 완료</button>
-          <button class="wiz-tab" data-rfilter="protected">⏳ 지연/주의</button>
+          <button type="button" class="wiz-tab active" data-rfilter="all">전체</button>
+          <button type="button" class="wiz-tab" data-rfilter="verified">전송 완료</button>
+          <button type="button" class="wiz-tab" data-rfilter="protected">지연/주의</button>
         </div>
         <span class="report-algo-pill" id="report-algo-pill">전송 방식: -</span>
       </div>
@@ -492,58 +570,67 @@
 
       <div class="wiz-footer">
         <span class="wizard-sub" id="report-foot-note">검증에 실패하거나 동기화가 미확정된 파일은 원본이 절대 삭제되지 않습니다.</span>
-        <button id="report-close-btn" class="btn btn-primary">확인 완료</button>
+        <div class="report-foot-actions">
+          <button id="report-retry-btn" type="button" class="btn btn-soft hidden" title="원본 보호 또는 오류가 발생한 항목만 출발지 패널에서 다시 선택합니다">주의 항목 다시 선택</button>
+          <button id="report-close-btn" type="button" class="btn btn-primary">확인 완료</button>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- 전송 시작 전 확인 및 충돌 해결 모달 -->
+  <!-- 전송 시작 전 확인 및 충돌 해결 모달 (#2 고정 헤더·고정 푸터 + 내부 스크롤) -->
   <div class="modal-backdrop hidden" id="transfer-confirm-backdrop" role="dialog" aria-modal="true" aria-labelledby="tc-title">
     <div class="tc-modal glass-card">
-      <div class="wizard-header">
+      <div class="wizard-header tc-header">
         <div class="tc-head-left">
           <span class="tc-mode-badge" id="tc-mode-badge">복사</span>
           <h3 id="tc-title">전송 확인</h3>
         </div>
-        <button id="tc-close-x" class="btn-icon" aria-label="닫기">✕</button>
+        <button id="tc-close-x" type="button" class="btn-icon" aria-label="닫기" title="닫기 (Esc)">✕</button>
       </div>
 
-      <div class="tc-route" id="tc-route"></div>
-      <div class="tc-summary-line" id="tc-summary-line"></div>
-      <div class="tc-items-preview" id="tc-items-preview"></div>
+      <div class="tc-body">
+        <div class="tc-route" id="tc-route"></div>
+        <div class="tc-summary-line" id="tc-summary-line"></div>
+        <div class="tc-items-preview" id="tc-items-preview"></div>
 
-      <div class="tc-warn-box hidden" id="tc-move-warn">
-        ⚠️ <strong>이동 모드:</strong> 무결성 검증이 통과된 파일은 <strong>출발지 원본이 삭제</strong>됩니다. 계속 진행할까요?
-      </div>
+        <div class="tc-warn-box hidden" id="tc-root-warn">
+          <strong>최상위(루트) 도착 안내:</strong> 도착 위치가 드라이브 루트(<code>/</code>)입니다. 특정 하위 폴더로 옮기려면 취소 후 도착 폴더에 들어가 주세요.
+        </div>
 
-      <div class="tc-info-box hidden" id="tc-evict-notice">
-        ℹ️ 서드파티 클라우드(OneDrive/Google Drive) 도착 시 전송 완료 후 자동 Mac 로컬 사본 비우기를 시도하며, macOS 정책상 비워지지 않으면 로컬 사본을 유지합니다. 비워진 파일은 '클라우드에만 있음' 상태가 되며 필요 시 Finder에서 '공간 확보' 또는 다시 내려받기를 사용할 수 있습니다.
-      </div>
+        <div class="tc-warn-box hidden" id="tc-move-warn">
+          <strong>이동 모드:</strong> 무결성 검증이 통과된 파일은 <strong>출발지 원본이 삭제</strong>됩니다. 계속 진행할까요?
+        </div>
 
-      <div class="tc-info-box hidden" id="tc-icloud-notice"></div>
+        <div class="tc-info-box hidden" id="tc-evict-notice">
+          서드파티 클라우드(OneDrive/Google Drive) 도착 시 전송 완료 후 자동 Mac 로컬 사본 비우기를 시도하며, macOS 정책상 비워지지 않으면 로컬 사본을 유지합니다. 비워진 파일은 '클라우드에만 있음' 상태가 되며 필요 시 Finder에서 '공간 확보' 또는 다시 내려받기를 사용할 수 있습니다.
+        </div>
 
-      <div class="tc-conflict-box hidden" id="tc-conflict-box">
-        <div class="tc-conflict-title" id="tc-conflict-title">도착지에 같은 이름의 항목이 있습니다</div>
-        <div class="tc-conflict-list" id="tc-conflict-list"></div>
-        <div class="tc-policy-grid" role="radiogroup" aria-label="충돌 처리 방식">
-          <label class="tc-policy-opt">
-            <input type="radio" name="tc-policy" value="skip" checked />
-            <span id="tc-opt-skip-label"><strong>건너뛰기</strong> (기본 · 기존 항목 유지)</span>
-          </label>
-          <label class="tc-policy-opt">
-            <input type="radio" name="tc-policy" value="rename" />
-            <span id="tc-opt-rename-label"><strong>이름 바꿔 저장</strong> (예: 파일 (1).txt)</span>
-          </label>
-          <label class="tc-policy-opt">
-            <input type="radio" name="tc-policy" value="overwrite" />
-            <span id="tc-opt-overwrite-label"><strong>덮어쓰기</strong> (기존 도착지 항목 대체)</span>
-          </label>
+        <div class="tc-info-box hidden" id="tc-icloud-notice"></div>
+
+        <div class="tc-conflict-box hidden" id="tc-conflict-box">
+          <div class="tc-conflict-title" id="tc-conflict-title">도착지에 같은 이름의 항목이 있습니다</div>
+          <div class="tc-conflict-list" id="tc-conflict-list"></div>
+          <div class="tc-policy-grid" role="radiogroup" aria-label="충돌 처리 방식">
+            <label class="tc-policy-opt">
+              <input type="radio" name="tc-policy" value="skip" checked />
+              <span id="tc-opt-skip-label"><strong>건너뛰기</strong> (기본 · 기존 항목 유지)</span>
+            </label>
+            <label class="tc-policy-opt">
+              <input type="radio" name="tc-policy" value="rename" />
+              <span id="tc-opt-rename-label"><strong>이름 바꿔 저장</strong> (예: 파일 (1).txt)</span>
+            </label>
+            <label class="tc-policy-opt">
+              <input type="radio" name="tc-policy" value="overwrite" />
+              <span id="tc-opt-overwrite-label"><strong>덮어쓰기</strong> (기존 도착지 항목 대체)</span>
+            </label>
+          </div>
         </div>
       </div>
 
-      <div class="confirm-actions">
-        <button id="tc-cancel" class="btn btn-soft">취소</button>
-        <button id="tc-confirm" class="btn btn-primary">전송 시작</button>
+      <div class="confirm-actions tc-footer">
+        <button id="tc-cancel" type="button" class="btn btn-soft">취소</button>
+        <button id="tc-confirm" type="button" class="btn btn-primary">전송 시작</button>
       </div>
     </div>
   </div>
@@ -555,8 +642,8 @@
       <p id="prompt-message"></p>
       <input type="text" id="prompt-input" class="prompt-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
       <div class="confirm-actions">
-        <button id="prompt-cancel" class="btn btn-soft">취소</button>
-        <button id="prompt-ok" class="btn btn-primary">확인</button>
+        <button id="prompt-cancel" type="button" class="btn btn-soft">취소</button>
+        <button id="prompt-ok" type="button" class="btn btn-primary">확인</button>
       </div>
     </div>
   </div>
@@ -567,14 +654,18 @@
       <h3 id="confirm-title">확인</h3>
       <p id="confirm-message"></p>
       <div class="confirm-actions">
-        <button id="confirm-no" class="btn btn-soft">취소</button>
-        <button id="confirm-yes" class="btn btn-primary">계속 진행</button>
+        <button id="confirm-no" type="button" class="btn btn-soft">취소</button>
+        <button id="confirm-yes" type="button" class="btn btn-primary">계속 진행</button>
       </div>
     </div>
   </div>
 
-  <!-- 토스트 컨테이너 -->
+  <!-- 브레드크럼 상위 경로 드롭다운 메뉴 (#19) -->
+  <div class="crumb-menu glass-card hidden" id="crumb-menu" role="menu"></div>
+
+  <!-- 토스트 컨테이너 (#8: 모달 뒤에 위치해 모달 버튼을 가리지 않으며, 모달 내 검증 토스트만 상단 중앙 표시) -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <div class="toast-stack toast-stack-modal" id="toast-stack-modal" aria-live="polite"></div>
 
   <script type="module" src="app.js"></script>
 </body>

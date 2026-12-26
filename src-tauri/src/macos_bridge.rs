@@ -185,11 +185,22 @@ fn find_bridge_bin() -> Result<PathBuf, String> {
 }
 
 async fn run_bridge(args: &[&str], stdin_data: Option<&[u8]>) -> Result<String, String> {
+    run_bridge_with_timeout(args, stdin_data, Duration::from_secs(25)).await
+}
+
+/// R5-BUG-6 (H-2): File Provider XPC가 멈추더라도 취소 불능 영구 행(hang)이 되지 않도록
+/// kill_on_drop(true) + 명시적 타임아웃을 강제합니다.
+async fn run_bridge_with_timeout(
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
     let bin = find_bridge_bin()?;
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -203,16 +214,16 @@ async fn run_bridge(args: &[&str], stdin_data: Option<&[u8]>) -> Result<String, 
 
     if let Some(bytes) = stdin_data {
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(bytes)
+            tokio::time::timeout(Duration::from_secs(5), stdin.write_all(bytes))
                 .await
+                .map_err(|_| "cb-macos-bridge stdin 전달 시간 초과".to_string())?
                 .map_err(|e| format!("cb-macos-bridge stdin 전달 실패: {e}"))?;
         }
     }
 
-    let out = child
-        .wait_with_output()
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
         .await
+        .map_err(|_| "cb-macos-bridge 응답 시간 초과 (File Provider 응답 지연)".to_string())?
         .map_err(|e| format!("cb-macos-bridge 대기 실패: {e}"))?;
 
     if !out.status.success() {
@@ -257,13 +268,17 @@ pub async fn is_downloaded_batch(paths: &[String]) -> HashMap<String, bool> {
     }
 }
 
-pub async fn is_downloaded_locally(path: &str) -> bool {
+pub async fn is_downloaded_locally_checked(path: &str) -> Option<bool> {
     match run_bridge(&["is-downloaded", path], None).await {
         Ok(out) => serde_json::from_str::<DownloadedResponse>(&out)
-            .map(|r| r.downloaded)
-            .unwrap_or(false),
-        Err(_) => false,
+            .ok()
+            .map(|r| r.downloaded),
+        Err(_) => None,
     }
+}
+
+pub async fn is_downloaded_locally(path: &str) -> bool {
+    is_downloaded_locally_checked(path).await.unwrap_or(false)
 }
 
 pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> UploadStateInfo {

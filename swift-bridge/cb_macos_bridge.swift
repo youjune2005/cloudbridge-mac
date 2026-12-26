@@ -204,18 +204,19 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
     let hasConflicts = values.ubiquitousItemHasUnresolvedConflicts
     let isExcluded = values.ubiquitousItemIsExcludedFromSync
 
-    // R2-BUG-6 & R4-BUG-1: 업로드 오류, 미해결 동기화 충돌, 또는 동기화 제외 항목이면 즉시 error 반환 (원본 삭제/Evict 차단)
+    // R2-BUG-6, R4-BUG-1 & R5-BUG-2:
+    // 1) 업로드 오류, 미해결 동기화 충돌, 동기화 제외 항목이면 즉시 error 반환 (원본 삭제/Evict 차단)
+    // 2) 덮어쓰기 중 기존 버전의 isUploaded==true가 남아 있어도 isUploading==true이면 업로드 진행 중으로 판정!
     let sizeMatches = (expectedSize == nil) || (expectedSize! < 0) || (actualSize == expectedSize!)
     let state: String
     if (upErr != nil && !upErr!.isEmpty) || hasConflicts == true || isExcluded == true {
         state = "error"
+    } else if isUploading == true {
+        state = "uploading"
     } else if isUp == true && sizeMatches {
-        // 1순위: isUploaded == true이고 크기가 일치하면 지연된 isUploading 플래그만으로 완료를 부정하지 않음
         state = "uploaded"
     } else if isUp == nil && isUploading == nil {
         state = "unsupported"
-    } else if isUploading == true {
-        state = "uploading"
     } else {
         state = "pending"
     }
