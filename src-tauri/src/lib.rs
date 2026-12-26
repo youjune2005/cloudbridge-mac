@@ -65,9 +65,12 @@ struct SelectionSizeResult {
 struct LiveStatsEvent {
     free_bytes: u64,
     transferring: bool,
+    active_copy: bool,
     speed: u64,
     current_name: String,
     percentage: u64,
+    file_bytes: u64,
+    file_size: u64,
 }
 
 #[tauri::command]
@@ -1278,31 +1281,67 @@ pub fn run() {
 
             tauri::async_runtime::spawn(async move {
                 let mut tick: u64 = 0;
+                // B1: 그룹 누적 평균 speed 대신 최근 구간 bytes 증가량으로 실제 현재 속도를 계산
+                let mut prev_total_bytes: Option<u64> = None;
+                let mut prev_sample_at: Option<std::time::Instant> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(900)).await;
                     tick = tick.wrapping_add(1);
                     let is_transferring = transfer_bg.running.load(Ordering::Relaxed);
+                    let mut active_copy = false;
                     let mut speed = 0_u64;
                     let mut current_name = String::new();
                     let mut percentage = 0_u64;
+                    let mut file_bytes = 0_u64;
+                    let mut file_size = 0_u64;
 
                     if is_transferring {
                         if let Ok(st) = rclone_bg.stats().await {
-                            speed = st.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) as u64;
+                            let now = std::time::Instant::now();
+                            let total_bytes = st.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let interval_speed = match (prev_total_bytes, prev_sample_at) {
+                                (Some(pb), Some(pt)) if total_bytes >= pb => {
+                                    let dt = now.duration_since(pt).as_secs_f64();
+                                    if dt >= 0.2 {
+                                        ((total_bytes - pb) as f64 / dt).round().max(0.0) as u64
+                                    } else {
+                                        0
+                                    }
+                                }
+                                _ => 0,
+                            };
+                            prev_total_bytes = Some(total_bytes);
+                            prev_sample_at = Some(now);
+
                             let active_list = st.get("transferring").and_then(|v| v.as_array());
                             let has_active_copy = active_list.map(|a| !a.is_empty()).unwrap_or(false);
-                            // BE-1 & P0-2: 실제 복사가 진행 중이며 취소 중이 아닐 때만 충분한 속도 샘플(>= 4 MB/s 상당)을 기록
-                            if has_active_copy
-                                && !transfer_bg.cancel_flag.load(Ordering::Relaxed)
-                                && speed >= 4 * 1024 * 1024
-                            {
-                                let _ = transfer_bg.record_throughput(speed, 1.0).await;
-                            }
                             if let Some(first) = active_list.and_then(|arr| arr.first()) {
-                                percentage = first
-                                    .get("percentage")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
+                                active_copy = true;
+                                file_bytes = first.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                                file_size = first.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                                // B1: rclone percentage만 믿지 않고 size > 0이면 bytes/size로 정확한 백분율 산출
+                                percentage = if file_size > 0 {
+                                    ((file_bytes as f64 / file_size as f64) * 100.0)
+                                        .round()
+                                        .clamp(0.0, 100.0) as u64
+                                } else {
+                                    first
+                                        .get("percentage")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                        .min(100)
+                                };
+                                let item_speed = first
+                                    .get("speed")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0)
+                                    .max(0.0) as u64;
+                                // B1: 최근 구간 증가 속도를 최우선 사용하고, 0일 때만 현재 파일의 개별 속도 폴백 (그룹 누적 평균 speed 배제)
+                                speed = if interval_speed > 0 {
+                                    interval_speed
+                                } else {
+                                    item_speed
+                                };
                                 let raw_name = first
                                     .get("name")
                                     .and_then(|v| v.as_str())
@@ -1312,7 +1351,17 @@ pub fn run() {
                                     .map(|s| s.to_string_lossy().to_string())
                                     .unwrap_or_else(|| raw_name.to_string());
                             }
+                            // P12: Disk Guard EWMA 학습은 실제 복사 중 + 취소 아님 + 충분한 구간 속도(>= 4 MB/s)일 때만 반영
+                            if has_active_copy
+                                && !transfer_bg.cancel_flag.load(Ordering::Relaxed)
+                                && interval_speed >= 4 * 1024 * 1024
+                            {
+                                let _ = transfer_bg.record_throughput(interval_speed, 1.0).await;
+                            }
                         }
+                    } else {
+                        prev_total_bytes = None;
+                        prev_sample_at = None;
                     }
 
                     // 디스크 여유 용량은 전송 중 매 틱, 유휴 중 4틱마다 갱신
@@ -1323,9 +1372,12 @@ pub fn run() {
                             LiveStatsEvent {
                                 free_bytes,
                                 transferring: is_transferring,
+                                active_copy,
                                 speed,
                                 current_name,
                                 percentage,
+                                file_bytes,
+                                file_size,
                             },
                         );
                     }

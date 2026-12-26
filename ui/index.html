@@ -119,9 +119,28 @@
 
         <div class="safety-badge" id="safety-badge" title="클라우드 반영 확인 보호 상태">
           <svg class="ico-sm" viewBox="0 0 16 16" fill="none"><path d="M8 1.8 3 3.8v3.9c0 3.2 2.1 5.6 5 6.5 2.9-.9 5-3.3 5-6.5V3.8L8 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m5.8 8 1.5 1.5L10.4 6.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span id="safety-badge-text">클라우드 반영 확인 보호 활성</span>
+          <span id="safety-badge-text">전송할 파일을 선택하세요</span>
         </div>
       </div>
+    </section>
+
+    <!-- P4 & P10: 추가 옵션 인라인 드로어 (추가 옵션 버튼 바로 아래에 펼쳐져 왼쪽 검색·새 폴더·파일 목록을 전혀 가리지 않음) -->
+    <section id="more-options-popover" class="options-popover glass-card hidden" role="region" aria-label="추가 옵션">
+      <label class="toggle-item" title="Mac 여유 공간보다 큰 파일은 로컬을 거치지 않고 클라우드 API로 직접 전송합니다">
+        <input type="checkbox" id="chk-fallback" checked />
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span>아주 큰 파일은 API로 바로 전송</span>
+      </label>
+      <label class="toggle-item" title="iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac 로컬 사본을 비웁니다. 클라우드 원본은 유지되며, 기본값은 꺼짐입니다.">
+        <input type="checkbox" id="chk-force-evict" />
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span>Mac에 받아둔 파일도 전송 후 비우기</span>
+      </label>
+      <label class="toggle-item" title="점(.)으로 시작하는 숨김 파일도 목록에 표시합니다. 기본값은 꺼짐입니다.">
+        <input type="checkbox" id="chk-show-hidden" />
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span>숨김 파일 보기</span>
+      </label>
     </section>
 
     <!-- 메인 듀얼 팬 + 중앙 전송 컨트롤 -->
@@ -153,6 +172,7 @@
           </div>
           <input type="search" id="left-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         </div>
+        <div class="pane-notice hidden" id="left-pane-notice" role="status" aria-live="polite"></div>
 
         <div class="file-list-wrap">
           <div class="file-list-head">
@@ -178,6 +198,7 @@
 
       <!-- 중앙 전송 컨트롤 레일 -->
       <aside class="transfer-rail">
+        <div class="rail-dir-hint hidden" id="rail-dir-hint" aria-live="polite"></div>
         <div class="rail-group" id="rail-group-l2r">
           <span class="rail-label">좌 → 우</span>
           <button id="btn-l2r-copy" class="rail-btn rail-copy" title="좌측에서 우측으로 복사">
@@ -237,6 +258,7 @@
           </div>
           <input type="search" id="right-filter" class="filter-input" placeholder="이 폴더에서 검색" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         </div>
+        <div class="pane-notice hidden" id="right-pane-notice" role="status" aria-live="polite"></div>
 
         <div class="file-list-wrap">
           <div class="file-list-head">
@@ -273,9 +295,12 @@
           <span class="stage-arrow">›</span>
           <span class="stage-chip" data-stage="commit" data-base-label="④ 원본 정리">④ 원본 정리</span>
         </div>
-        <button id="btn-open-report" class="btn btn-chip report-trigger hidden" title="최근 전송의 파일별 검증 결과를 자세히 확인합니다">
-          📋 검증 리포트
-        </button>
+        <div class="stage-row-right">
+          <span class="transfer-route-pill hidden" id="transfer-route-pill" title="현재 진행 중인 전송의 출발지 → 도착지 고정 경로"></span>
+          <button id="btn-open-report" class="btn btn-chip report-trigger hidden" title="최근 전송의 파일별 검증 결과를 자세히 확인합니다">
+            📋 검증 리포트
+          </button>
+        </div>
       </div>
       <div class="progress-row">
         <div class="progress-bar-wrap">
@@ -492,7 +517,7 @@
       </div>
 
       <div class="tc-info-box hidden" id="tc-evict-notice">
-        ℹ️ 이 클라우드는 Mac에서 자동으로 로컬 사본을 비우지 못할 수 있습니다. 필요하면 Finder의 '공간 확보' 메뉴를 사용해 주세요.
+        ℹ️ 서드파티 클라우드(OneDrive/Google Drive) 도착 시 전송 완료 후 자동 Mac 로컬 사본 비우기를 시도하며, macOS 정책상 비워지지 않으면 로컬 사본을 유지합니다. 비워진 파일은 '클라우드에만 있음' 상태가 되며 필요 시 Finder에서 '공간 확보' 또는 다시 내려받기를 사용할 수 있습니다.
       </div>
 
       <div class="tc-info-box hidden" id="tc-icloud-notice"></div>
@@ -523,7 +548,7 @@
     </div>
   </div>
 
-  <!-- 입력 모달 (새 폴더 / 이름 변경용) -->
+  <!-- 입력 모달 (새 폴더용) -->
   <div class="modal-backdrop hidden" id="prompt-backdrop" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
     <div class="confirm-modal glass-card">
       <h3 id="prompt-title">입력</h3>
@@ -546,25 +571,6 @@
         <button id="confirm-yes" class="btn btn-primary">계속 진행</button>
       </div>
     </div>
-  </div>
-
-  <!-- UI-1 & UI-12: 추가 옵션 팝오버 (body 최상위 고정 레이어 + 쉬운 한국어 문구) -->
-  <div id="more-options-popover" class="options-popover glass-card hidden" role="menu">
-    <label class="toggle-item" title="Mac 여유 공간보다 큰 파일은 로컬을 거치지 않고 클라우드 API로 직접 전송합니다">
-      <input type="checkbox" id="chk-fallback" checked />
-      <span class="toggle-track"><span class="toggle-thumb"></span></span>
-      <span>아주 큰 파일은 API로 바로 전송</span>
-    </label>
-    <label class="toggle-item" title="iCloud처럼 Mac에 이미 받아 둔 파일도 전송이 끝난 뒤 Mac 로컬 사본을 비웁니다. 클라우드 원본은 유지되며, 기본값은 꺼짐입니다.">
-      <input type="checkbox" id="chk-force-evict" />
-      <span class="toggle-track"><span class="toggle-thumb"></span></span>
-      <span>Mac에 받아둔 파일도 전송 후 비우기</span>
-    </label>
-    <label class="toggle-item" title="점(.)으로 시작하는 숨김 파일도 목록에 표시합니다. 기본값은 꺼짐입니다.">
-      <input type="checkbox" id="chk-show-hidden" />
-      <span class="toggle-track"><span class="toggle-thumb"></span></span>
-      <span>숨김 파일 보기</span>
-    </label>
   </div>
 
   <!-- 토스트 컨테이너 -->
