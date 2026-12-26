@@ -89,9 +89,9 @@ impl RcloneInner {
         let password = random_token(22);
         let base_url = format!("http://127.0.0.1:{port}");
         // S-12: 로컬 루프백(127.0.0.1) rclone JSON-RPC 통신이 시스템 HTTP_PROXY/ALL_PROXY로 유출되지 않도록 프록시 완전 차단
+        // R2-BUG-5: 요청별 타임아웃(call_with_timeout)을 적용해 대용량 해시 계산·대형 폴더 스캔이 60초에 끊기지 않도록 함
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("HTTP 클라이언트 초기화 실패: {e}"))?;
 
@@ -208,6 +208,16 @@ impl RcloneClient {
     }
 
     pub async fn call(&self, endpoint: &str, payload: Value) -> Result<Value, String> {
+        self.call_with_timeout(endpoint, payload, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        endpoint: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let (url, user, password, http) = {
             let guard = self.inner.read().await;
             (
@@ -221,6 +231,7 @@ impl RcloneClient {
         let res = http
             .post(&url)
             .basic_auth(&user, Some(&password))
+            .timeout(timeout)
             .json(&payload)
             .send()
             .await
@@ -279,10 +290,15 @@ impl RcloneClient {
             "fs": fs,
             "remote": remote.trim_matches('/'),
         });
-        if recurse {
+        let timeout = if recurse {
             payload["opt"] = json!({ "recurse": true, "filesOnly": true });
-        }
-        let data = self.call("/operations/list", payload).await?;
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(60)
+        };
+        let data = self
+            .call_with_timeout("/operations/list", payload, timeout)
+            .await?;
         let entries = data
             .get("list")
             .and_then(|v| v.as_array())
@@ -291,14 +307,16 @@ impl RcloneClient {
         Ok(entries)
     }
 
-    /// 파일과 빈 하위 폴더를 모두 포함해 재귀 조회합니다 (P0-3 빈 폴더 누락 방지).
+    /// 파일과 빈 하위 폴더를 모두 포함해 재귀 조회합니다 (P0-3 빈 폴더 누락 방지 · R2-BUG-5 대용량 폴더 타임아웃 완화).
     pub async fn list_dir_recursive_all(&self, fs: &str, remote: &str) -> Result<Vec<Value>, String> {
         let payload = json!({
             "fs": fs,
             "remote": remote.trim_matches('/'),
             "opt": { "recurse": true }
         });
-        let data = self.call("/operations/list", payload).await?;
+        let data = self
+            .call_with_timeout("/operations/list", payload, Duration::from_secs(600))
+            .await?;
         let entries = data
             .get("list")
             .and_then(|v| v.as_array())
@@ -470,14 +488,21 @@ impl RcloneClient {
             opt["showHash"] = json!(true);
             opt["hashTypes"] = json!([ht]);
         }
+        // R2-BUG-5: 대용량(수~수십 GB) 파일 SHA-256 해시 계산이 60초를 넘겨도 중단되지 않도록 10분 타임아웃 적용
+        let timeout = if hash_type.is_some() {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(60)
+        };
         let data = self
-            .call(
+            .call_with_timeout(
                 "/operations/stat",
                 json!({
                     "fs": fs,
                     "remote": remote.trim_matches('/'),
                     "opt": opt,
                 }),
+                timeout,
             )
             .await?;
 

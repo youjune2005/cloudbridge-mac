@@ -613,7 +613,9 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                         );
                         ok_count += 1;
                     }
-                    SyncGateResult::Stalled(info) | SyncGateResult::Timeout(info) => {
+                    SyncGateResult::Stalled(info)
+                    | SyncGateResult::Timeout(info)
+                    | SyncGateResult::Error(info) => {
                         emit_wizard_log(
                             &app,
                             format!(

@@ -40,6 +40,10 @@ struct UploadStateResponse {
     is_uploaded: Option<bool>,
     #[serde(default)]
     is_uploading: Option<bool>,
+    #[serde(default)]
+    upload_error: Option<String>,
+    #[serde(default)]
+    has_conflicts: Option<bool>,
 }
 
 fn default_neg_one() -> i64 {
@@ -53,6 +57,8 @@ pub struct UploadStateInfo {
     pub size: i64,
     pub is_uploaded: Option<bool>,
     pub is_uploading: Option<bool>,
+    pub upload_error: Option<String>,
+    pub has_conflicts: Option<bool>,
 }
 
 pub fn format_bytes_human(bytes: u64) -> String {
@@ -78,6 +84,8 @@ impl UploadStateInfo {
             size: -1,
             is_uploaded: None,
             is_uploading: None,
+            upload_error: None,
+            has_conflicts: None,
         }
     }
 
@@ -85,13 +93,22 @@ impl UploadStateInfo {
         self.state == UploadState::Uploading || self.is_uploading == Some(true)
     }
 
-    /// UI-9: 일반 사용자 로그에 내부 Rust/Swift 필드명 대신 자연스러운 한국어 상태 문구를 제공
+    /// UI-9 & R2-BUG-6: 일반 사용자 로그에 내부 필드명 대신 자연스러운 한국어 상태(업로드 오류·충돌 포함)를 제공
     pub fn user_summary(&self) -> String {
         let size_part = if self.size >= 0 {
             format!(" · 크기 {}", format_bytes_human(self.size as u64))
         } else {
             String::new()
         };
+        if self.state == UploadState::Error {
+            if let Some(err) = self.upload_error.as_deref().filter(|s| !s.is_empty()) {
+                return format!("업로드 오류({err}){size_part}");
+            }
+            if self.has_conflicts == Some(true) {
+                return format!("동기화 충돌 감지{size_part}");
+            }
+            return format!("업로드 오류{size_part}");
+        }
         if self.state == UploadState::Uploaded || self.is_uploaded == Some(true) {
             format!("업로드 완료{size_part}")
         } else if self.is_actively_uploading() {
@@ -121,6 +138,7 @@ pub enum UploadState {
     Uploading,
     Pending,
     Unsupported,
+    Error,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +146,7 @@ pub enum SyncGateResult {
     Uploaded(UploadStateInfo),
     Stalled(UploadStateInfo),
     Unsupported(UploadStateInfo),
+    Error(UploadStateInfo),
     Cancelled,
     Timeout(UploadStateInfo),
 }
@@ -253,6 +272,7 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
                     "uploaded" => UploadState::Uploaded,
                     "uploading" => UploadState::Uploading,
                     "pending" => UploadState::Pending,
+                    "error" => UploadState::Error,
                     _ => UploadState::Unsupported,
                 };
                 UploadStateInfo {
@@ -261,6 +281,8 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
                     size: resp.size,
                     is_uploaded: resp.is_uploaded,
                     is_uploading: resp.is_uploading,
+                    upload_error: resp.upload_error,
+                    has_conflicts: resp.has_conflicts,
                 }
             }
             Err(_) => UploadStateInfo::unsupported(),
@@ -322,6 +344,14 @@ where
         tick_cb(elapsed as u64, &info);
 
         match info.state {
+            UploadState::Error => {
+                log_cb(format!(
+                    "  ❌ 클라우드 동기화 오류 감지: {} ({})",
+                    file_name,
+                    info.user_summary()
+                ));
+                return SyncGateResult::Error(info);
+            }
             UploadState::Uploaded => {
                 uploaded_streak += 1;
                 if uploaded_streak >= required_uploaded_streak {

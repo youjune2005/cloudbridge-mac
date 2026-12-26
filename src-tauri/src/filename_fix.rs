@@ -438,9 +438,22 @@ pub fn fix_rel_path(rel_path: &str) -> NameFixResult {
     }
 }
 
-/// 보정 결과 동일 경로 충돌이 발생할 경우 파일 덮어쓰기를 막기 위해 고유 접미사 부여
-pub fn deduplicate_dst_path(dst_rel: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(dst_rel.to_string()) {
+/// R2-BUG-2: 보정 결과 또는 macOS APFS(로컬 브리지) 대소문자·NFD/NFC 차이로 인해
+/// 서로 다른 파일(`Report.txt` vs `report.txt`)이 같은 파일을 덮어쓰고 유실되는 문제를 방지합니다.
+pub fn deduplicate_dst_path_ex(
+    dst_rel: &str,
+    used_keys: &mut HashSet<String>,
+    case_insensitive: bool,
+) -> String {
+    let make_key = |p: &str| -> String {
+        let nfc: String = p.nfc().collect();
+        if case_insensitive {
+            nfc.to_lowercase()
+        } else {
+            nfc
+        }
+    };
+    if used_keys.insert(make_key(dst_rel)) {
         return dst_rel.to_string();
     }
 
@@ -462,7 +475,7 @@ pub fn deduplicate_dst_path(dst_rel: &str, used: &mut HashSet<String>) -> String
             Some(d) => format!("{d}/{candidate_name}"),
             None => candidate_name,
         };
-        if used.insert(candidate.clone()) {
+        if used_keys.insert(make_key(&candidate)) {
             return candidate;
         }
     }
@@ -558,7 +571,18 @@ mod tests {
         assert_eq!(res.fixed, "보고서폴더/한글.txt");
 
         let mut used = HashSet::new();
-        assert_eq!(deduplicate_dst_path("보고서폴더/한글.txt", &mut used), "보고서폴더/한글.txt");
-        assert_eq!(deduplicate_dst_path("보고서폴더/한글.txt", &mut used), "보고서폴더/한글_fixed1.txt");
+        assert_eq!(deduplicate_dst_path_ex("보고서폴더/한글.txt", &mut used, false), "보고서폴더/한글.txt");
+        assert_eq!(deduplicate_dst_path_ex("보고서폴더/한글.txt", &mut used, false), "보고서폴더/한글_fixed1.txt");
+
+        // R2-BUG-2: APFS(case-insensitive + NFC) 대상에서는 Report.txt와 report.txt가 충돌하지 않도록 자동 분리
+        let mut apfs_used = HashSet::new();
+        assert_eq!(
+            deduplicate_dst_path_ex("folder/Report.txt", &mut apfs_used, true),
+            "folder/Report.txt"
+        );
+        assert_eq!(
+            deduplicate_dst_path_ex("folder/report.txt", &mut apfs_used, true),
+            "folder/report_fixed1.txt"
+        );
     }
 }

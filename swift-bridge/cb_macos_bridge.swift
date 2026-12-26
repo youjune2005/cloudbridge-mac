@@ -27,6 +27,8 @@ struct UploadStateResponse: Codable {
     let size: Int64
     let is_uploaded: Bool?
     let is_uploading: Bool?
+    let upload_error: String?
+    let has_conflicts: Bool?
 }
 
 struct EvictResponse: Codable {
@@ -163,7 +165,9 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
             exists: false,
             size: -1,
             is_uploaded: nil,
-            is_uploading: nil
+            is_uploading: nil,
+            upload_error: nil,
+            has_conflicts: nil
         ))
         return
     }
@@ -171,26 +175,37 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
     let actualSize = Int64(st.st_size)
     let url = URL(fileURLWithPath: path)
     guard let values = try? url.resourceValues(
-        forKeys: [.ubiquitousItemIsUploadedKey, .ubiquitousItemIsUploadingKey]
+        forKeys: [
+            .ubiquitousItemIsUploadedKey,
+            .ubiquitousItemIsUploadingKey,
+            .ubiquitousItemUploadingErrorKey,
+            .ubiquitousItemHasUnresolvedConflictsKey
+        ]
     ) else {
         emitJSON(UploadStateResponse(
             state: "unsupported",
             exists: true,
             size: actualSize,
             is_uploaded: nil,
-            is_uploading: nil
+            is_uploading: nil,
+            upload_error: nil,
+            has_conflicts: nil
         ))
         return
     }
 
     let isUp = values.ubiquitousItemIsUploaded
     let isUploading = values.ubiquitousItemIsUploading
+    let upErr = values.ubiquitousItemUploadingError?.localizedDescription
+    let hasConflicts = values.ubiquitousItemHasUnresolvedConflicts
 
-    // 1순위: isUploaded == true이고 (기대 크기가 없거나 실제 크기가 기대 크기와 일치)하면
-    // 지연된 isUploading == true 플래그만으로 완료를 부정하지 않고 uploaded로 판정
+    // R2-BUG-6: 업로드 오류 또는 미해결 동기화 충돌이 감지되면 즉시 error 반환 (원본 삭제/Evict 차단)
     let sizeMatches = (expectedSize == nil) || (expectedSize! < 0) || (actualSize == expectedSize!)
     let state: String
-    if isUp == true && sizeMatches {
+    if (upErr != nil && !upErr!.isEmpty) || hasConflicts == true {
+        state = "error"
+    } else if isUp == true && sizeMatches {
+        // 1순위: isUploaded == true이고 크기가 일치하면 지연된 isUploading 플래그만으로 완료를 부정하지 않음
         state = "uploaded"
     } else if isUp == nil && isUploading == nil {
         state = "unsupported"
@@ -205,7 +220,9 @@ func handleUploadState(_ path: String, expectedSize: Int64?) {
         exists: true,
         size: actualSize,
         is_uploaded: isUp,
-        is_uploading: isUploading
+        is_uploading: isUploading,
+        upload_error: upErr,
+        has_conflicts: hasConflicts
     ))
 }
 

@@ -720,9 +720,6 @@ async fn check_transfer_conflicts(
                             if e.get("IsDir").and_then(|v| v.as_bool()).unwrap_or(false) {
                                 continue;
                             }
-                            f_cnt += 1;
-                            let sz = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
-                            f_bytes = f_bytes.saturating_add(sz);
                             if let Some(p) = e.get("Path").and_then(|v| v.as_str()) {
                                 let trimmed = p.trim_matches('/');
                                 let sub = if !base.is_empty() {
@@ -730,6 +727,15 @@ async fn check_transfer_conflicts(
                                 } else {
                                     trimmed
                                 };
+                                // R2-BUG-4: macOS 로컬 브리지 폴더 내부의 .DS_Store 메타 파일은 전송 대상·파일 수 집계에서 제외
+                                if src.is_local_bridge
+                                    && std::path::Path::new(sub)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        == Some(".DS_Store")
+                                {
+                                    continue;
+                                }
                                 let key = if fix_korean_filenames {
                                     filename_fix::fix_rel_path(sub).fixed
                                 } else {
@@ -737,6 +743,9 @@ async fn check_transfer_conflicts(
                                 };
                                 src_sub_fixed_files.insert(key);
                             }
+                            f_cnt += 1;
+                            let sz = e.get("Size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+                            f_bytes = f_bytes.saturating_add(sz);
                         }
                         dir_file_count = Some(f_cnt);
                         dir_total_bytes = Some(f_bytes);
