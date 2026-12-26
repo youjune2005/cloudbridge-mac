@@ -269,14 +269,18 @@ pub async fn check_upload_state(path: &str, expected_size: Option<i64>) -> Uploa
     }
 }
 
-/// Sync Gate 대기 (BE-1):
-/// - `isUploaded == true && size == expected_size` 이면 즉시 Uploaded 반환
+/// Sync Gate 대기 (BE-1 & BUG-3):
+/// - `isUploaded == true && size == expected_size` 이면 Uploaded 판정
+/// - 덮어쓰기(`overwrite_settle == true`)인 경우 macOS File Provider가 직전 버전의 오래된 `isUploaded=true`를
+///   초기 수백 ms 동안 유지하는 경합을 막기 위해 초기 안정화 대기(1.2초) 후 연속 2회 Uploaded 확인 시 통과
 /// - `isUploading == true` (실제 업로드 진행 중)일 때는 파일 크기가 먼저 고정되더라도 성급히 stalled로 끊지 않고 `hard_timeout_secs`까지 대기
 /// - `Pending` 상태(업로드 플래그 꺼짐 + 미완료)가 `stall_secs` 이상 변화 없이 멈춰 있을 때만 Stalled 반환
 /// - 로그는 상태 변경 시 + 20초 간격으로만 남겨 과도한 반복 방지
+#[allow(clippy::too_many_arguments)]
 pub async fn wait_until_uploaded<F, P>(
     path: &str,
     expected_size: Option<i64>,
+    overwrite_settle: bool,
     cancel_flag: &Arc<AtomicBool>,
     stall_secs: f64,
     hard_timeout_secs: f64,
@@ -291,6 +295,8 @@ where
     let mut last_log_elapsed = -100.0_f64;
     let mut last_logged_state: Option<UploadState> = None;
     let mut unsupported_streak = 0_u32;
+    let mut uploaded_streak = 0_u32;
+    let required_uploaded_streak: u32 = if overwrite_settle { 2 } else { 1 };
     let mut pending_stable_size: Option<i64> = None;
     let mut pending_since = Instant::now();
 
@@ -299,6 +305,17 @@ where
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string());
 
+    // BUG-3: 기존 동기화 파일을 덮어쓴 직후(0~500ms) iCloud/OneDrive File Provider가
+    // 이전 버전의 isUploaded=true를 그대로 반환하는 경합을 막기 위한 초기 안정화 대기
+    if overwrite_settle {
+        for _ in 0..6 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return SyncGateResult::Cancelled;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     while !cancel_flag.load(Ordering::Relaxed) {
         let info = check_upload_state(path, expected_size).await;
         let elapsed = start.elapsed().as_secs_f64();
@@ -306,9 +323,13 @@ where
 
         match info.state {
             UploadState::Uploaded => {
-                return SyncGateResult::Uploaded(info);
+                uploaded_streak += 1;
+                if uploaded_streak >= required_uploaded_streak {
+                    return SyncGateResult::Uploaded(info);
+                }
             }
             UploadState::Unsupported => {
+                uploaded_streak = 0;
                 unsupported_streak += 1;
                 if unsupported_streak >= 3 {
                     return SyncGateResult::Unsupported(info);
@@ -316,10 +337,12 @@ where
             }
             UploadState::Uploading => {
                 // BE-1: 실제 업로드 중(isUploading=true)에는 크기 안정만으로 중단하지 않고 hard_timeout까지 대기
+                uploaded_streak = 0;
                 unsupported_streak = 0;
                 pending_stable_size = None;
             }
             UploadState::Pending => {
+                uploaded_streak = 0;
                 unsupported_streak = 0;
                 if info.is_actively_uploading() {
                     pending_stable_size = None;
@@ -376,6 +399,73 @@ pub async fn evict_local_copy(path: &str) -> (bool, String) {
         },
         Err(e) => (false, e),
     }
+}
+
+pub async fn start_hydration(path: &str) -> (bool, String) {
+    match run_bridge(&["hydrate", path], None).await {
+        Ok(out) => match serde_json::from_str::<EvictResponse>(&out) {
+            Ok(r) => (r.ok, r.error),
+            Err(e) => (false, format!("Hydrate 응답 파싱 오류: {e}")),
+        },
+        Err(e) => (false, e),
+    }
+}
+
+/// BUG-4: 클라우드 전용(dataless) Mode B 파일을 rclone 복사 전에 공식 macOS API로 먼저 내려받아
+/// Hydration 도중 발생하는 수십 나노초 mtime 변동(`source file is being updated`) 오류를 예방합니다.
+pub async fn wait_until_downloaded<F>(
+    path: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    timeout_secs: f64,
+    mut log_cb: F,
+) -> Result<(), String>
+where
+    F: FnMut(String),
+{
+    if is_downloaded_locally(path).await {
+        return Ok(());
+    }
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string());
+
+    let (ok, err) = start_hydration(path).await;
+    if !ok {
+        log_cb(format!(
+            "  ℹ️ [{file_name}] 사전 다운로드 요청 생략({err}) — 전송 중 직접 읽기를 시도합니다."
+        ));
+        return Ok(());
+    }
+    log_cb(format!("  ☁️ Mac으로 임시 다운로드(Hydration) 중: {file_name}"));
+
+    let start = Instant::now();
+    let mut last_log = 0.0_f64;
+    while !cancel_flag.load(Ordering::Relaxed) {
+        if is_downloaded_locally(path).await {
+            // Hydration 완료 직후 APFS mtime 메타데이터가 안정화되도록 짧게 대기
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Ok(());
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= timeout_secs {
+            log_cb(format!(
+                "  ⏳ [{file_name}] 사전 다운로드 대기({}초) 초과 — 직접 읽기 폴백 진행",
+                elapsed as u64
+            ));
+            return Ok(());
+        }
+        if elapsed - last_log >= 15.0 {
+            log_cb(format!(
+                "  ☁️ Mac 임시 다운로드 진행 중... ({file_name}, {}초 경과)",
+                elapsed as u64
+            ));
+            last_log = elapsed;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    Err("사용자가 전송을 취소했습니다.".to_string())
 }
 
 pub async fn open_in_finder(path: &str) -> Result<(), String> {

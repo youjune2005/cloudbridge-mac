@@ -314,42 +314,54 @@ impl RcloneClient {
         dst_fs: &str,
         dst_remote: &str,
     ) -> Result<i64, String> {
-        let data = self
-            .call(
-                "/operations/copyfile",
-                json!({
-                    "srcFs": src_fs,
-                    "srcRemote": src_remote.trim_matches('/'),
-                    "dstFs": dst_fs,
-                    "dstRemote": dst_remote.trim_matches('/'),
-                    "_async": true,
-                }),
-            )
-            .await?;
-        data.get("jobid")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+        self.copy_file_opts(src_fs, src_remote, dst_fs, dst_remote, false)
+            .await
     }
 
-    pub async fn move_file(
+    /// BUG-5: 덮어쓰기 또는 무결성 재복사 시 `IgnoreTimes: true`로 크기·수정시각 동일 파일의 묵음 스킵을 방지합니다.
+    pub async fn copy_file_opts(
         &self,
         src_fs: &str,
         src_remote: &str,
         dst_fs: &str,
         dst_remote: &str,
+        ignore_times: bool,
     ) -> Result<i64, String> {
-        let data = self
-            .call(
-                "/operations/movefile",
-                json!({
-                    "srcFs": src_fs,
-                    "srcRemote": src_remote.trim_matches('/'),
-                    "dstFs": dst_fs,
-                    "dstRemote": dst_remote.trim_matches('/'),
-                    "_async": true,
-                }),
-            )
-            .await?;
+        let mut payload = json!({
+            "srcFs": src_fs,
+            "srcRemote": src_remote.trim_matches('/'),
+            "dstFs": dst_fs,
+            "dstRemote": dst_remote.trim_matches('/'),
+            "_async": true,
+        });
+        if ignore_times {
+            payload["_config"] = json!({ "IgnoreTimes": true });
+        }
+        let data = self.call("/operations/copyfile", payload).await?;
+        data.get("jobid")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Rclone jobid 응답 누락".to_string())
+    }
+
+    pub async fn move_file_opts(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+        ignore_times: bool,
+    ) -> Result<i64, String> {
+        let mut payload = json!({
+            "srcFs": src_fs,
+            "srcRemote": src_remote.trim_matches('/'),
+            "dstFs": dst_fs,
+            "dstRemote": dst_remote.trim_matches('/'),
+            "_async": true,
+        });
+        if ignore_times {
+            payload["_config"] = json!({ "IgnoreTimes": true });
+        }
+        let data = self.call("/operations/movefile", payload).await?;
         data.get("jobid")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| "Rclone jobid 응답 누락".to_string())

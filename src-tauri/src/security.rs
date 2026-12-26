@@ -1,7 +1,9 @@
 use crate::macos_bridge::DiscoverResponse;
 use crate::transfer::CloudEndpoint;
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 const ALLOWED_EXTERNAL_URLS: [&str; 2] = [
     "https://rclone.org/drive/#making-your-own-client-id",
@@ -308,10 +310,80 @@ pub fn validate_open_finder_target(
     }
 }
 
-/// S-07: 동일 드라이브·동일 경로 자기 덮어쓰기/자기 이동 방지
+fn normalize_cmp_rel(rel: &str, case_insensitive: bool) -> String {
+    let nfc: String = rel.trim_matches('/').nfc().collect();
+    if case_insensitive {
+        nfc.to_lowercase()
+    } else {
+        nfc
+    }
+}
+
+fn same_fs_root(src_fs: &str, dst_fs: &str, is_local_bridge: bool) -> bool {
+    let s = src_fs.trim_end_matches('/');
+    let d = dst_fs.trim_end_matches('/');
+    if s == d {
+        return true;
+    }
+    if is_local_bridge {
+        if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(s), std::fs::canonicalize(d)) {
+            return cs == cd;
+        }
+    }
+    false
+}
+
+/// S-07: 동일 드라이브·동일 경로 자기 덮어쓰기/자기 이동 방지 (NFC 정규화 비교 포함)
 pub fn is_same_destination(src_fs: &str, src_rel: &str, dst_fs: &str, dst_rel: &str) -> bool {
-    src_fs.trim_end_matches('/') == dst_fs.trim_end_matches('/')
-        && src_rel.trim_matches('/') == dst_rel.trim_matches('/')
+    is_same_destination_ex(src_fs, src_rel, dst_fs, dst_rel, false)
+}
+
+/// S-07 & BUG-2: 로컬 브리지(macOS APFS)에서는 NFD↔NFC 및 대소문자 미구분 동일 파일까지 함께 차단
+pub fn is_same_destination_ex(
+    src_fs: &str,
+    src_rel: &str,
+    dst_fs: &str,
+    dst_rel: &str,
+    both_local_bridge: bool,
+) -> bool {
+    let (eff_s_fs, eff_s_rel) = resolve_bridge_rclone_target(src_fs, both_local_bridge, src_rel);
+    let (eff_d_fs, eff_d_rel) = resolve_bridge_rclone_target(dst_fs, both_local_bridge, dst_rel);
+    same_fs_root(&eff_s_fs, &eff_d_fs, both_local_bridge)
+        && normalize_cmp_rel(&eff_s_rel, both_local_bridge)
+            == normalize_cmp_rel(&eff_d_rel, both_local_bridge)
+}
+
+/// BUG-1: 동일 드라이브에서 폴더를 자기 자신 또는 자신의 하위 폴더로 복사/이동하는 재귀·유실 위험 차단
+pub fn is_same_or_descendant_dir(
+    src_fs: &str,
+    src_dir_rel: &str,
+    dst_fs: &str,
+    dst_dir_rel: &str,
+    both_local_bridge: bool,
+) -> bool {
+    let (eff_s_fs, eff_s_rel) = resolve_bridge_rclone_target(src_fs, both_local_bridge, src_dir_rel);
+    let (eff_d_fs, eff_d_rel) = resolve_bridge_rclone_target(dst_fs, both_local_bridge, dst_dir_rel);
+    if !same_fs_root(&eff_s_fs, &eff_d_fs, both_local_bridge) {
+        return false;
+    }
+    let s_norm = normalize_cmp_rel(&eff_s_rel, both_local_bridge);
+    let d_norm = normalize_cmp_rel(&eff_d_rel, both_local_bridge);
+    if s_norm.is_empty() {
+        // iCloud Desktop/Documents 링크 루트 자체 → 같은 링크 루트 및 그 하위 전부 차단
+        return true;
+    }
+    d_norm == s_norm || d_norm.starts_with(&format!("{s_norm}/"))
+}
+
+/// BUG-2: macOS APFS에서 서로 다른 경로 표기(NFD↔NFC, 대소문자 차이 등)가 실제 동일 inode를 가리키는지 확인
+pub fn is_same_local_file(p1: &Path, p2: &Path) -> bool {
+    if p1 == p2 {
+        return true;
+    }
+    match (std::fs::symlink_metadata(p1), std::fs::symlink_metadata(p2)) {
+        (Ok(m1), Ok(m2)) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+        _ => false,
+    }
 }
 
 /// S-10: 허용된 충돌 정책 화이트리스트 검증
@@ -517,6 +589,45 @@ mod tests {
         assert!(is_same_destination("gdrive:", "a/b.txt", "gdrive:", "/a/b.txt"));
         assert!(!is_same_destination("gdrive:", "a/b.txt", "gdrive:", "a/c.txt"));
         assert!(!is_same_destination("gdrive:", "a/b.txt", "onedrive:", "a/b.txt"));
+        // BUG-2: NFD↔NFC 및 APFS 대소문자 미구분 동일 파일 차단
+        let nfd: String = "한글파일.txt".nfd().collect();
+        let nfc: String = "한글파일.txt".nfc().collect();
+        assert!(is_same_destination_ex("/tmp/bridge", &nfd, "/tmp/bridge", &nfc, true));
+        assert!(is_same_destination_ex("/tmp/bridge", "Case.txt", "/tmp/bridge", "case.txt", true));
+        assert!(!is_same_destination_ex("gdrive:", "Case.txt", "gdrive:", "case.txt", false));
+    }
+
+    #[test]
+    fn test_bug1_same_or_descendant_dir_guard() {
+        assert!(is_same_or_descendant_dir("gdrive:", "A", "gdrive:", "A", false));
+        assert!(is_same_or_descendant_dir("gdrive:", "A", "gdrive:", "A/sub", false));
+        assert!(is_same_or_descendant_dir("gdrive:", "A", "gdrive:", "A/sub/deep", false));
+        assert!(!is_same_or_descendant_dir("gdrive:", "A", "gdrive:", "AB", false));
+        assert!(!is_same_or_descendant_dir("gdrive:", "A", "gdrive:", "B", false));
+        assert!(!is_same_or_descendant_dir("gdrive:", "A", "onedrive:", "A/sub", false));
+        // APFS 대소문자/NFD 하위 폴더 차단
+        let nfd_dir: String = "과제폴더".nfd().collect();
+        let nfc_sub: String = "과제폴더/하위".nfc().collect();
+        assert!(is_same_or_descendant_dir("/tmp/b", &nfd_dir, "/tmp/b", &nfc_sub, true));
+        assert!(is_same_or_descendant_dir("/tmp/b", "Docs", "/tmp/b", "docs/sub", true));
+    }
+
+    #[test]
+    fn test_bug2_same_local_file_inode_guard() {
+        let base = std::env::temp_dir().join(format!("cb_inode_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p_upper = base.join("SameFile.txt");
+        std::fs::write(&p_upper, b"hello").unwrap();
+        let p_lower = base.join("samefile.txt");
+        // macOS 기본 APFS(case-insensitive)에서는 동일 inode로 감지
+        if p_lower.exists() {
+            assert!(is_same_local_file(&p_upper, &p_lower));
+        }
+        let p_other = base.join("other.txt");
+        std::fs::write(&p_other, b"hello").unwrap();
+        assert!(!is_same_local_file(&p_upper, &p_other));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

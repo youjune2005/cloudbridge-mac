@@ -275,6 +275,22 @@ func handleEvict(_ path: String) {
     }
 }
 
+func handleHydrate(_ path: String) {
+    guard let safePath = resolveAuthorizedBridgePath(path, allowCloudStorageRoot: false) else {
+        emitJSON(EvictResponse(ok: false, error: "허용된 클라우드 로컬 브리지 경로가 아니거나 심볼릭 링크입니다."))
+        return
+    }
+    // 클라우드 전용(dataless) 파일을 전송 전에 macOS 공식 API로 사전 다운로드(Hydration)해
+    // rclone 복사 중 발생하는 수십 나노초 mtime 변동 오류 및 대용량 타임아웃 방지
+    let url = URL(fileURLWithPath: safePath)
+    do {
+        try FileManager.default.startDownloadingUbiquitousItem(at: url)
+        emitJSON(EvictResponse(ok: true, error: ""))
+    } catch {
+        emitJSON(EvictResponse(ok: false, error: error.localizedDescription))
+    }
+}
+
 func handleOpenFinder(_ rawPath: String) {
     // S-02: 허용된 로컬 브리지 내부의 실제 디렉터리만 Finder로 열기 ('-a Finder --'로 앱 실행/플래그 주입 차단)
     guard let safePath = resolveAuthorizedBridgePath(rawPath, allowCloudStorageRoot: true),
@@ -299,7 +315,7 @@ func handleOpenSettings() {
 
 let args = CommandLine.arguments
 guard args.count >= 2 else {
-    fputs("Usage: cb-macos-bridge <discover|disk-free|is-downloaded|status-batch|upload-state|evict|open-finder|open-icloud-settings> [arg]\n", stderr)
+    fputs("Usage: cb-macos-bridge <discover|disk-free|is-downloaded|status-batch|upload-state|evict|hydrate|open-finder|open-icloud-settings> [arg]\n", stderr)
     exit(2)
 }
 
@@ -320,6 +336,9 @@ case "upload-state":
 case "evict":
     let p = args.count >= 3 ? args[2] : ""
     handleEvict(p)
+case "hydrate":
+    let p = args.count >= 3 ? args[2] : ""
+    handleHydrate(p)
 case "open-finder":
     if args.count >= 3 {
         handleOpenFinder(args[2])

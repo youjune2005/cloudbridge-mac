@@ -1544,13 +1544,15 @@ function showTransferConfirmModal({ src, srcDir, dst, items, dstDir, moveMode, p
       const frag = document.createDocumentFragment();
       if (conflictDetails.length > 0) {
         conflictDetails.forEach((c) => {
-          const detailNote = c.is_dir && c.existing_is_dir
-            ? c.overlapping_files > 0
-              ? ` (폴더 · 내부 겹치는 파일 ${c.overlapping_files}개)`
-              : " (동일 이름 폴더 존재)"
-            : c.is_dir
-              ? " (폴더)"
-              : "";
+          const detailNote = c.is_dir !== c.existing_is_dir
+            ? ` (형식 충돌: ${c.is_dir ? "폴더→기존 파일" : "파일→기존 폴더"} · 덮어쓰기 불가)`
+            : c.is_dir && c.existing_is_dir
+              ? c.overlapping_files > 0
+                ? ` (폴더 · 내부 겹치는 파일 ${c.overlapping_files}개)`
+                : " (동일 이름 폴더 존재)"
+              : c.is_dir
+                ? " (폴더)"
+                : "";
           frag.appendChild(createEl("div", "", `• ${c.name}${detailNote}`));
         });
       } else {

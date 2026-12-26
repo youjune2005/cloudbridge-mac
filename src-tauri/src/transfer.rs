@@ -391,13 +391,24 @@ struct FileTask {
     origin_dir: Option<String>,
 }
 
-/// P0-3: 빈 폴더(또는 선택된 폴더/중첩 빈 폴더) 생성·검증용 작업 단위
+/// P0-3 & BUG-8: 빈 폴더(또는 선택된 폴더/중첩 빈 폴더) 생성·검증용 작업 단위
 #[derive(Debug, Clone)]
 struct DirTask {
+    origin_dir: String,
     src_rel: String,
     dst_rel: String,
     is_empty_dir: bool,
     existed_before: bool,
+}
+
+/// BUG-3 & BUG-9: Case 2(Mode B 도착) 쓰기 완료 후 Sync Gate·Evict·원본 보호에 필요한 컨텍스트
+struct WrittenBridgeRecord {
+    task: FileTask,
+    dst_local: std::path::PathBuf,
+    local_verify: Option<VerifyOutcome>,
+    existed_before: bool,
+    src_local: Option<std::path::PathBuf>,
+    was_src_local: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -620,10 +631,13 @@ async fn ep_copy_file(
     src_rel: &str,
     dst: FsRef<'_>,
     dst_rel: &str,
+    ignore_times: bool,
 ) -> Result<i64, String> {
     let (s_fs, s_rel) = src.resolve(src_rel);
     let (d_fs, d_rel) = dst.resolve(dst_rel);
-    rclone.copy_file(&s_fs, &s_rel, &d_fs, &d_rel).await
+    rclone
+        .copy_file_opts(&s_fs, &s_rel, &d_fs, &d_rel, ignore_times)
+        .await
 }
 
 async fn ep_move_file(
@@ -632,10 +646,109 @@ async fn ep_move_file(
     src_rel: &str,
     dst: FsRef<'_>,
     dst_rel: &str,
+    ignore_times: bool,
 ) -> Result<i64, String> {
     let (s_fs, s_rel) = src.resolve(src_rel);
     let (d_fs, d_rel) = dst.resolve(dst_rel);
-    rclone.move_file(&s_fs, &s_rel, &d_fs, &d_rel).await
+    rclone
+        .move_file_opts(&s_fs, &s_rel, &d_fs, &d_rel, ignore_times)
+        .await
+}
+
+/// BUG-4 Layer 2: macOS File Provider Hydration 직후 수십 나노초 mtime 변동으로 rclone이
+/// `source file is being updated` 오류를 낸 경우, 안정화 대기 후 1회 안전 재시도합니다.
+async fn ep_copy_file_and_wait(
+    ctx: &TransferCtx<'_>,
+    src: FsRef<'_>,
+    src_rel: &str,
+    dst: FsRef<'_>,
+    dst_rel: &str,
+    ignore_times: bool,
+) -> Result<(), String> {
+    let jobid = ep_copy_file(ctx.rclone, src, src_rel, dst, dst_rel, ignore_times).await?;
+    match wait_job(ctx.rclone, ctx.ctrl, jobid).await {
+        Ok(()) => Ok(()),
+        Err(e)
+            if src.is_local_bridge
+                && !ctx.ctrl.cancel_flag.load(Ordering::Relaxed)
+                && e.contains("source file is being updated") =>
+        {
+            emit_log(
+                ctx.app,
+                format!(
+                    "  ℹ️ [{}] 클라우드 파일 임시 다운로드 직후 메타데이터 안정화 대기 후 재시도...",
+                    basename(dst_rel)
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let retry_id = ep_copy_file(ctx.rclone, src, src_rel, dst, dst_rel, true).await?;
+            wait_job(ctx.rclone, ctx.ctrl, retry_id).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn ep_move_file_and_wait(
+    ctx: &TransferCtx<'_>,
+    src: FsRef<'_>,
+    src_rel: &str,
+    dst: FsRef<'_>,
+    dst_rel: &str,
+    ignore_times: bool,
+) -> Result<(), String> {
+    let jobid = ep_move_file(ctx.rclone, src, src_rel, dst, dst_rel, ignore_times).await?;
+    match wait_job(ctx.rclone, ctx.ctrl, jobid).await {
+        Ok(()) => Ok(()),
+        Err(e)
+            if src.is_local_bridge
+                && !ctx.ctrl.cancel_flag.load(Ordering::Relaxed)
+                && e.contains("source file is being updated") =>
+        {
+            emit_log(
+                ctx.app,
+                format!(
+                    "  ℹ️ [{}] 클라우드 파일 임시 다운로드 직후 메타데이터 안정화 대기 후 재시도...",
+                    basename(dst_rel)
+                ),
+            );
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let retry_id = ep_move_file(ctx.rclone, src, src_rel, dst, dst_rel, true).await?;
+            wait_job(ctx.rclone, ctx.ctrl, retry_id).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// BUG-2: 출발지·도착지가 논리 경로(NFC/APFS 대소문자 포함) 또는 실제 로컬 inode 기준으로 동일 파일인지 검사
+fn assert_not_same_target(
+    req: &TransferRequest,
+    src_rel: &str,
+    dst_rel: &str,
+) -> Result<(), String> {
+    let both_local = req.src.is_local_bridge && req.dst.is_local_bridge;
+    if security::is_same_destination_ex(&req.src.fs, src_rel, &req.dst.fs, dst_rel, both_local) {
+        return Err(
+            "출발지와 도착지가 동일한 파일입니다. 데이터 보호를 위해 자기 덮어쓰기/삭제를 차단했습니다."
+                .to_string(),
+        );
+    }
+    if both_local {
+        if let (Some(sr), Some(dr)) = (req.src.local_root.as_deref(), req.dst.local_root.as_deref())
+        {
+            if let (Ok(sp), Ok(dp)) = (
+                security::resolve_safe_local_path(sr, src_rel, false),
+                security::resolve_safe_local_path(dr, dst_rel, false),
+            ) {
+                if security::is_same_local_file(&sp, &dp) {
+                    return Err(
+                        "출발지와 도착지가 macOS 파일시스템상 동일한 파일(inode)입니다. 데이터 보호를 위해 전송을 차단했습니다."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn ep_stat_file(
@@ -869,6 +982,7 @@ pub fn evaluate_stat_pair(
 }
 
 /// 도착지 충돌 정책("skip" | "overwrite" | "rename")을 적용해 실제 쓸 목적지 경로와 기존 존재 여부를 결정합니다.
+/// BUG-6: 도착지에 같은 이름의 폴더가 이미 존재하는 경우, 파일로 덮어쓰기를 시도하지 않고 명확히 차단합니다.
 async fn resolve_conflict_target(
     rclone: &RcloneClient,
     dst: FsRef<'_>,
@@ -876,12 +990,12 @@ async fn resolve_conflict_target(
     policy: &str,
     used_dsts: &mut HashSet<String>,
 ) -> Result<Option<(String, bool)>, String> {
-    let exists = used_dsts.contains(dst_rel)
-        || ep_stat_any(rclone, dst, dst_rel)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
+    let existing_stat = if used_dsts.contains(dst_rel) {
+        None
+    } else {
+        ep_stat_any(rclone, dst, dst_rel).await.ok().flatten()
+    };
+    let exists = used_dsts.contains(dst_rel) || existing_stat.is_some();
 
     if !exists {
         used_dsts.insert(dst_rel.to_string());
@@ -890,6 +1004,11 @@ async fn resolve_conflict_target(
 
     match policy {
         "overwrite" => {
+            if matches!(existing_stat, Some(ref st) if st.is_dir) {
+                return Err(format!(
+                    "도착지에 같은 이름의 폴더가 이미 있어 파일로 덮어쓸 수 없습니다: {dst_rel} ('이름 바꿔 저장' 또는 '건너뛰기'를 선택해 주세요.)"
+                ));
+            }
             used_dsts.insert(dst_rel.to_string());
             Ok(Some((dst_rel.to_string(), true)))
         }
@@ -1088,12 +1207,21 @@ async fn expand_items(
             } else {
                 format!("{dst_prefix}/{repaired_folder}")
             };
-            let base_existed = used_dst_dirs.contains(&base_rel)
-                || ep_stat_any(ctx.rclone, dst_ref, &base_rel)
+            let base_stat = if used_dst_dirs.contains(&base_rel) {
+                None
+            } else {
+                ep_stat_any(ctx.rclone, dst_ref, &base_rel)
                     .await
                     .ok()
                     .flatten()
-                    .is_some();
+            };
+            let base_existed = used_dst_dirs.contains(&base_rel) || base_stat.is_some();
+            // BUG-6: 도착지에 같은 이름의 파일이 이미 있는 경우 폴더로 덮어쓰기 차단
+            if conflict_policy == "overwrite" && matches!(base_stat, Some(ref st) if !st.is_dir) {
+                return Err(format!(
+                    "도착지에 같은 이름의 파일이 이미 있어 폴더로 덮어쓸 수 없습니다: {base_rel} ('이름 바꿔 저장' 또는 '건너뛰기'를 선택해 주세요.)"
+                ));
+            }
 
             let (target_folder_name, target_folder_rel, folder_existed_before) =
                 if conflict_policy == "rename" && base_existed {
@@ -1184,8 +1312,9 @@ async fn expand_items(
                 });
             }
 
-            // P0-3 & P0-1: 선택된 폴더 자체를 기록 (빈 폴더이거나 새로 생성될 폴더 추적)
+            // P0-3, P0-1, BUG-8: 선택된 폴더 자체를 기록 (origin_dir 포함)
             dir_tasks.push(DirTask {
+                origin_dir: clean_item_rel.clone(),
                 src_rel: clean_item_rel.clone(),
                 dst_rel: target_folder_rel.clone(),
                 is_empty_dir: file_count_in_dir == 0 && sub_dirs.is_empty(),
@@ -1208,6 +1337,7 @@ async fn expand_items(
                     .flatten()
                     .is_some();
                 dir_tasks.push(DirTask {
+                    origin_dir: clean_item_rel.clone(),
                     src_rel: format!("{clean_item_rel}/{sub}"),
                     dst_rel: dst_sub_rel,
                     is_empty_dir: true,
@@ -1220,11 +1350,13 @@ async fn expand_items(
     Ok((tasks, origin_dirs, dir_tasks))
 }
 
-/// P0-3: 빈 폴더(또는 새로 생성할 도착 폴더)를 실제로 생성하고 도착지 존재 여부를 검증합니다.
+/// P0-3, BUG-6, BUG-8: 빈 폴더(또는 새로 생성할 도착 폴더)를 생성·검증하고
+/// 건너뛴 폴더의 상위 origin_dir을 보호 카운트에 정확히 기록합니다.
 async fn ensure_destination_dirs(
     ctx: &TransferCtx<'_>,
     req: &TransferRequest,
     dir_tasks: &[DirTask],
+    dir_protected_counts: &mut HashMap<String, usize>,
     report: &mut TransferReport,
     created_dst_dirs: &mut HashSet<String>,
 ) -> Result<(), String> {
@@ -1233,8 +1365,52 @@ async fn ensure_destination_dirs(
         if ctx.ctrl.cancel_flag.load(Ordering::Relaxed) {
             return Err("사용자가 전송을 취소했습니다.".to_string());
         }
-        // 충돌 건너뛰기 정책이고 빈 폴더가 이미 도착지에 있으면 기존 폴더 유지
+        // BUG-6: 도착지 동일 경로에 이미 '파일'이 존재하는지 확인
+        let existing_stat = ep_stat_any(ctx.rclone, dst_ref, &dt.dst_rel)
+            .await
+            .ok()
+            .flatten();
+        if matches!(existing_stat, Some(ref st) if !st.is_dir) {
+            if req.conflict_policy == "skip" {
+                *dir_protected_counts
+                    .entry(dt.origin_dir.clone())
+                    .or_insert(0) += 1;
+                emit_log(
+                    ctx.app,
+                    format!(
+                        "  ⏭️ [형식 충돌 건너뛰기] 도착지에 같은 이름의 파일이 있어 폴더 생성을 건너뜁니다: {}",
+                        dt.dst_rel
+                    ),
+                );
+                if dt.is_empty_dir {
+                    report.push(VerificationItemRecord {
+                        src_rel: dt.src_rel.clone(),
+                        dst_rel: dt.dst_rel.clone(),
+                        size: 0,
+                        verified: false,
+                        method: "형식 충돌 건너뛰기".into(),
+                        hash_algo: None,
+                        hash_short: None,
+                        source_action: "kept".into(),
+                        cloud_sync_state: "na".into(),
+                        skipped: true,
+                        kept_local_after_evict: false,
+                        note: "도착지에 같은 이름의 파일이 있어 건너뜀".into(),
+                    });
+                }
+                continue;
+            }
+            return Err(format!(
+                "도착지에 같은 이름의 파일이 이미 있어 폴더를 생성할 수 없습니다: {} ('이름 바꿔 저장' 또는 '건너뛰기'를 선택해 주세요.)",
+                dt.dst_rel
+            ));
+        }
+
+        // 충돌 건너뛰기 정책이고 빈 폴더가 이미 도착지에 있으면 기존 폴더 유지 (원본 폴더도 삭제 차단)
         if dt.existed_before && dt.is_empty_dir && req.conflict_policy == "skip" {
+            *dir_protected_counts
+                .entry(dt.origin_dir.clone())
+                .or_insert(0) += 1;
             emit_log(
                 ctx.app,
                 format!("  ⏭️ [충돌 건너뛰기] 이미 존재하는 폴더 유지: {}", dt.dst_rel),
@@ -1284,6 +1460,7 @@ async fn ensure_destination_dirs(
         if dt.is_empty_dir {
             emit_log(ctx.app, format!("  📁 빈 폴더 생성 및 확인 완료: {}", dt.dst_rel));
             let is_verified = req.move_mode && req.guard.verify_before_delete;
+            // BUG-8: 원본 빈 폴더는 실제 cleanup_empty_source_dirs 성공 시에만 "deleted"로 전환
             report.push(VerificationItemRecord {
                 src_rel: dt.src_rel.clone(),
                 dst_rel: dt.dst_rel.clone(),
@@ -1296,11 +1473,7 @@ async fn ensure_destination_dirs(
                 },
                 hash_algo: None,
                 hash_short: None,
-                source_action: if req.move_mode {
-                    "deleted".into()
-                } else {
-                    "kept".into()
-                },
+                source_action: "kept".into(),
                 cloud_sync_state: "na".into(),
                 skipped: false,
                 kept_local_after_evict: false,
@@ -1468,8 +1641,8 @@ async fn verify_with_retries(
                 last_outcome.reason
             ),
         );
-        let jobid = ep_copy_file(ctx.rclone, src, src_rel, dst, dst_rel).await?;
-        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+        // BUG-5: 무결성 불일치 재복사 시에는 반드시 IgnoreTimes=true로 강제 재업로드
+        ep_copy_file_and_wait(ctx, src, src_rel, dst, dst_rel, true).await?;
         let dst_stat = ep_stat_file(ctx.rclone, dst, dst_rel, common_hash).await?;
         last_outcome = evaluate_stat_pair(src_stat.as_ref(), dst_stat.as_ref(), common_hash);
         if last_outcome.passed {
@@ -1485,6 +1658,7 @@ async fn cleanup_empty_source_dirs(
     src: FsRef<'_>,
     origin_dirs: &[String],
     dir_protected_counts: &HashMap<String, usize>,
+    report: &mut TransferReport,
 ) {
     for dir in origin_dirs {
         let protected = dir_protected_counts.get(dir).copied().unwrap_or(0);
@@ -1492,7 +1666,7 @@ async fn cleanup_empty_source_dirs(
             emit_log(
                 ctx.app,
                 format!(
-                    "  🛡️ 폴더 '{dir}' 내 미검증/보호/건너뜀 파일({protected}건)이 있어 원본 폴더를 유지합니다."
+                    "  🛡️ 폴더 '{dir}' 내 미검증/보호/건너뜀 항목({protected}건)이 있어 원본 폴더를 유지합니다."
                 ),
             );
             continue;
@@ -1501,6 +1675,18 @@ async fn cleanup_empty_source_dirs(
             emit_log(ctx.app, format!("  ℹ️ 빈 원본 폴더 정리 생략({dir}): {e}"));
         } else {
             emit_log(ctx.app, format!("  🧹 빈 원본 폴더 정리 완료: {dir}"));
+            // BUG-8: 실제로 원본 빈 폴더가 정리된 경우에만 리포트의 빈 폴더 항목을 deleted로 반영
+            let prefix = format!("{dir}/");
+            for item in &mut report.items {
+                if !item.skipped
+                    && item.source_action == "kept"
+                    && (item.src_rel == *dir || item.src_rel.starts_with(&prefix))
+                    && item.method.contains("빈 폴더")
+                {
+                    item.source_action = "deleted".into();
+                    report.deleted_count += 1;
+                }
+            }
         }
     }
 }
@@ -1529,19 +1715,21 @@ async fn run_verified_direct_move(
         return Err("이동할 파일 또는 폴더가 없습니다.".to_string());
     }
 
-    ensure_destination_dirs(ctx, req, &dir_tasks, report, created_dst_dirs).await?;
-
     let src_ref = FsRef::from_endpoint(&req.src);
     let dst_ref = FsRef::from_endpoint(&req.dst);
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
-    for dt in &dir_tasks {
-        if dt.existed_before && dt.is_empty_dir && req.conflict_policy == "skip" {
-            *dir_protected_counts.entry(dt.src_rel.clone()).or_insert(0) += 1;
-        }
-    }
+    ensure_destination_dirs(
+        ctx,
+        req,
+        &dir_tasks,
+        &mut dir_protected_counts,
+        report,
+        created_dst_dirs,
+    )
+    .await?;
 
     if tasks.is_empty() {
-        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts, report).await;
         return Ok(());
     }
 
@@ -1583,9 +1771,7 @@ async fn run_verified_direct_move(
         };
         task.dst_rel = resolved_dst;
 
-        if security::is_same_destination(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel) {
-            return Err("출발지와 도착지 경로가 동일합니다.".to_string());
-        }
+        assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
         let fname = basename(&task.dst_rel);
         emit_progress(
             ctx.app,
@@ -1601,8 +1787,15 @@ async fn run_verified_direct_move(
             .flatten();
 
         let copy_started = Instant::now();
-        let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
-        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+        ep_copy_file_and_wait(
+            ctx,
+            src_ref,
+            &task.src_rel,
+            dst_ref,
+            &task.dst_rel,
+            existed_before,
+        )
+        .await?;
         let _ = ctx
             .ctrl
             .record_throughput(task.size, copy_started.elapsed().as_secs_f64())
@@ -1764,7 +1957,7 @@ async fn run_verified_direct_move(
         emit_progress(ctx.app, idx + 1, active_total, pct, format!("완료: {fname}"));
     }
 
-    cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+    cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts, report).await;
     Ok(())
 }
 
@@ -1796,16 +1989,20 @@ async fn run_direct(
     let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
 
     emit_stage(ctx.app, "copy", "직접 전송 진행 중...", ctx.skipped_stages);
-    ensure_destination_dirs(ctx, req, &dir_tasks, report, created_dst_dirs).await?;
-    for dt in &dir_tasks {
-        if dt.existed_before && dt.is_empty_dir && req.conflict_policy == "skip" {
-            *dir_protected_counts.entry(dt.src_rel.clone()).or_insert(0) += 1;
-        }
-    }
+    ensure_destination_dirs(
+        ctx,
+        req,
+        &dir_tasks,
+        &mut dir_protected_counts,
+        report,
+        created_dst_dirs,
+    )
+    .await?;
 
     if tasks.is_empty() {
         if req.move_mode {
-            cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+            cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts, report)
+                .await;
         }
         return Ok(());
     }
@@ -1839,9 +2036,7 @@ async fn run_direct(
         };
         task.dst_rel = resolved_dst;
 
-        if security::is_same_destination(&req.src.fs, &task.src_rel, &req.dst.fs, &task.dst_rel) {
-            return Err("출발지와 도착지 경로가 동일합니다.".to_string());
-        }
+        assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
 
         let fname = basename(&task.dst_rel);
         emit_progress(
@@ -1853,12 +2048,27 @@ async fn run_direct(
         );
 
         let t0 = Instant::now();
-        let jobid = if req.move_mode {
-            ep_move_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
+        if req.move_mode {
+            ep_move_file_and_wait(
+                ctx,
+                src_ref,
+                &task.src_rel,
+                dst_ref,
+                &task.dst_rel,
+                existed_before,
+            )
+            .await?;
         } else {
-            ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
-        };
-        wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+            ep_copy_file_and_wait(
+                ctx,
+                src_ref,
+                &task.src_rel,
+                dst_ref,
+                &task.dst_rel,
+                existed_before,
+            )
+            .await?;
+        }
         let _ = ctx
             .ctrl
             .record_throughput(task.size, t0.elapsed().as_secs_f64())
@@ -1929,17 +2139,19 @@ async fn run_direct(
     }
 
     if req.move_mode {
-        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts, report).await;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bridged(
     ctx: &TransferCtx<'_>,
     req: &TransferRequest,
     tasks: Vec<FileTask>,
     origin_dirs: Vec<String>,
+    mut dir_protected_counts: HashMap<String, usize>,
     common_hash: Option<String>,
     report: &mut TransferReport,
     created_dsts: &mut Vec<CreatedDstRecord>,
@@ -1956,7 +2168,6 @@ async fn run_bridged(
         1
     };
     let verify_move = req.move_mode && req.guard.verify_before_delete;
-    let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
     let mut conflict_used: HashSet<String> = HashSet::new();
 
     let remotes: HashSet<String> = ctx
@@ -2000,6 +2211,9 @@ async fn run_bridged(
                     continue;
                 };
                 ov.dst_rel = resolved_dst;
+                if security::is_same_destination(&fs_s, &ov.src_rel, &fs_d, &ov.dst_rel) {
+                    return Err("출발지와 도착지가 동일한 경로입니다.".to_string());
+                }
 
                 let ov_name = basename(&ov.dst_rel);
                 emit_log(
@@ -2025,8 +2239,15 @@ async fn run_bridged(
                         .await
                         .ok()
                         .flatten();
-                    let jobid = ep_copy_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?;
-                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+                    ep_copy_file_and_wait(
+                        ctx,
+                        fb_src_ref,
+                        &ov.src_rel,
+                        fb_dst_ref,
+                        &ov.dst_rel,
+                        existed_before,
+                    )
+                    .await?;
                     created_dsts.push(CreatedDstRecord {
                         rel_path: ov.dst_rel.clone(),
                         existed_before,
@@ -2097,12 +2318,27 @@ async fn run_bridged(
                         });
                     }
                 } else {
-                    let jobid = if req.move_mode {
-                        ep_move_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?
+                    if req.move_mode {
+                        ep_move_file_and_wait(
+                            ctx,
+                            fb_src_ref,
+                            &ov.src_rel,
+                            fb_dst_ref,
+                            &ov.dst_rel,
+                            existed_before,
+                        )
+                        .await?;
                     } else {
-                        ep_copy_file(ctx.rclone, fb_src_ref, &ov.src_rel, fb_dst_ref, &ov.dst_rel).await?
-                    };
-                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+                        ep_copy_file_and_wait(
+                            ctx,
+                            fb_src_ref,
+                            &ov.src_rel,
+                            fb_dst_ref,
+                            &ov.dst_rel,
+                            existed_before,
+                        )
+                        .await?;
+                    }
                     created_dsts.push(CreatedDstRecord {
                         rel_path: ov.dst_rel.clone(),
                         existed_before,
@@ -2187,11 +2423,30 @@ async fn run_bridged(
                     continue;
                 };
                 task.dst_rel = resolved_dst;
+                assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
 
                 let src_local = security::resolve_safe_local_path(src_root, &task.src_rel, false)?;
                 let fname = basename(&task.dst_rel);
                 let was_local =
                     macos_bridge::is_downloaded_locally(&src_local.to_string_lossy()).await;
+
+                // BUG-4 Layer 1: 클라우드 전용(dataless) 출발지 파일은 복사 전에 공식 API로 먼저 Hydration 완료
+                if !was_local {
+                    emit_progress(
+                        ctx.app,
+                        done,
+                        total,
+                        calc_percent(done, total, 0.15),
+                        format!("{}/{total} Mac 임시 다운로드 중 · {fname}", done + 1),
+                    );
+                    macos_bridge::wait_until_downloaded(
+                        &src_local.to_string_lossy(),
+                        &ctx.ctrl.cancel_flag,
+                        180.0,
+                        |msg| emit_log(ctx.app, msg),
+                    )
+                    .await?;
+                }
 
                 emit_stage(ctx.app, "copy", format!("원격 업로드 중: {fname}"), ctx.skipped_stages);
                 emit_progress(
@@ -2204,8 +2459,15 @@ async fn run_bridged(
 
                 if verify_move {
                     let file_t0 = Instant::now();
-                    let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
-                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+                    ep_copy_file_and_wait(
+                        ctx,
+                        src_ref,
+                        &task.src_rel,
+                        dst_ref,
+                        &task.dst_rel,
+                        existed_before,
+                    )
+                    .await?;
                     batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
                     let _ = ctx
                         .ctrl
@@ -2313,17 +2575,51 @@ async fn run_bridged(
                     }
                 } else {
                     let file_t0 = Instant::now();
-                    let jobid = if req.move_mode {
-                        ep_move_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
+                    if req.move_mode {
+                        ep_move_file_and_wait(
+                            ctx,
+                            src_ref,
+                            &task.src_rel,
+                            dst_ref,
+                            &task.dst_rel,
+                            existed_before,
+                        )
+                        .await?;
                     } else {
-                        ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?
-                    };
-                    wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+                        ep_copy_file_and_wait(
+                            ctx,
+                            src_ref,
+                            &task.src_rel,
+                            dst_ref,
+                            &task.dst_rel,
+                            existed_before,
+                        )
+                        .await?;
+                    }
                     batch_transferred_bytes = batch_transferred_bytes.saturating_add(task.size);
                     let _ = ctx
                         .ctrl
                         .record_throughput(task.size, file_t0.elapsed().as_secs_f64())
                         .await;
+                    // BUG-9: Case 1 일반 복사/이동에서도 도착 파일 존재와 바이트 크기 확인
+                    let dst_stat = ep_stat_file(ctx.rclone, dst_ref, &task.dst_rel, None).await?;
+                    match dst_stat {
+                        Some(st) if !st.is_dir && (st.size < 0 || st.size as u64 == task.size) => {}
+                        Some(st) => {
+                            return Err(format!(
+                                "도착 파일 크기가 일치하지 않습니다: {} (기대 {} ≠ 실제 {} B)",
+                                task.dst_rel,
+                                format_bytes_human(task.size),
+                                st.size
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "전송 후 도착지에서 파일을 찾을 수 없습니다: {}",
+                                task.dst_rel
+                            ));
+                        }
+                    }
                     created_dsts.push(CreatedDstRecord {
                         rel_path: task.dst_rel.clone(),
                         existed_before,
@@ -2383,8 +2679,7 @@ async fn run_bridged(
             .as_deref()
             .ok_or_else(|| "도착지 로컬 브리지 경로가 없습니다.".to_string())?;
 
-        let mut written_records: Vec<(FileTask, std::path::PathBuf, Option<VerifyOutcome>)> =
-            Vec::new();
+        let mut written_records: Vec<WrittenBridgeRecord> = Vec::new();
         let case2_copy_started = Instant::now();
         let mut case2_transferred_bytes: u64 = 0;
 
@@ -2411,6 +2706,7 @@ async fn run_bridged(
                 continue;
             };
             task.dst_rel = resolved_dst;
+            assert_not_same_target(req, &task.src_rel, &task.dst_rel)?;
 
             let src_local = if req.src.is_local_bridge {
                 match req.src.local_root.as_deref() {
@@ -2433,6 +2729,26 @@ async fn run_bridged(
             }
             let dst_name = basename(&task.dst_rel);
 
+            // BUG-4 Layer 1: 출발지가 클라우드 전용(dataless) 로컬 브리지 파일이면 복사 전 사전 Hydration 수행
+            if let Some(sp) = &src_local {
+                if !was_src_local {
+                    emit_progress(
+                        ctx.app,
+                        done,
+                        total,
+                        calc_percent(written_total, total, 0.12),
+                        format!("{}/{total} Mac 임시 다운로드 중 · {dst_name}", written_total + 1),
+                    );
+                    macos_bridge::wait_until_downloaded(
+                        &sp.to_string_lossy(),
+                        &ctx.ctrl.cancel_flag,
+                        180.0,
+                        |msg| emit_log(ctx.app, msg),
+                    )
+                    .await?;
+                }
+            }
+
             let pre_src_stat = if verify_move && !req.src.is_local_bridge {
                 ep_stat_file(ctx.rclone, src_ref, &task.src_rel, common_hash.as_deref())
                     .await
@@ -2451,8 +2767,15 @@ async fn run_bridged(
                 format!("{}/{total} 로컬 쓰기 중 · {dst_name}", written_total + 1),
             );
             let file_t0 = Instant::now();
-            let jobid = ep_copy_file(ctx.rclone, src_ref, &task.src_rel, dst_ref, &task.dst_rel).await?;
-            wait_job(ctx.rclone, ctx.ctrl, jobid).await?;
+            ep_copy_file_and_wait(
+                ctx,
+                src_ref,
+                &task.src_rel,
+                dst_ref,
+                &task.dst_rel,
+                existed_before,
+            )
+            .await?;
             case2_transferred_bytes = case2_transferred_bytes.saturating_add(task.size);
             let _ = ctx
                 .ctrl
@@ -2527,7 +2850,14 @@ async fn run_bridged(
                 }
             }
 
-            written_records.push((task, dst_local, local_verify));
+            written_records.push(WrittenBridgeRecord {
+                task,
+                dst_local,
+                local_verify,
+                existed_before,
+                src_local,
+                was_src_local,
+            });
         }
 
         let _ = ctx
@@ -2557,7 +2887,15 @@ async fn run_bridged(
             ),
         );
 
-        for (task, dst_local, local_verify) in written_records {
+        for rec in written_records {
+            let WrittenBridgeRecord {
+                task,
+                dst_local,
+                local_verify,
+                existed_before,
+                src_local,
+                was_src_local,
+            } = rec;
             let dst_name = basename(&task.dst_rel);
             let expected_sz = local_verify
                 .as_ref()
@@ -2566,6 +2904,7 @@ async fn run_bridged(
             let (stall_secs, hard_timeout_secs) =
                 sync_gate_timeouts(task.size, req.move_mode, &req.dst.provider);
 
+            // BUG-3: 덮어쓰기(existed_before=true)인 경우 직전 버전의 오래된 isUploaded=true 경합을 막기 위해 안정화 확인 활성화
             let res = macos_bridge::wait_until_uploaded(
                 &dst_local.to_string_lossy(),
                 if expected_sz >= 0 {
@@ -2573,6 +2912,7 @@ async fn run_bridged(
                 } else {
                     None
                 },
+                existed_before,
                 &ctx.ctrl.cancel_flag,
                 stall_secs,
                 hard_timeout_secs,
@@ -2609,6 +2949,12 @@ async fn run_bridged(
                             let v = local_verify.unwrap();
                             if let Some(dir) = &task.origin_dir {
                                 *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
+                            }
+                            // BUG-9: 이동 원본이 보존될 때 임시 다운로드된 출발지 로컬 사본 회수
+                            if let Some(sp) = &src_local {
+                                if !was_src_local || req.guard.force_evict_after_read {
+                                    let _ = try_evict(ctx.app, sp, &req.src.provider, "출발지").await;
+                                }
                             }
                             report.push(VerificationItemRecord {
                                 src_rel: task.src_rel,
@@ -2652,6 +2998,11 @@ async fn run_bridged(
                         if !stability_ok {
                             if let Some(dir) = &task.origin_dir {
                                 *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
+                            }
+                            if let Some(sp) = &src_local {
+                                if !was_src_local || req.guard.force_evict_after_read {
+                                    let _ = try_evict(ctx.app, sp, &req.src.provider, "출발지").await;
+                                }
                             }
                             emit_log(
                                 ctx.app,
@@ -2760,6 +3111,11 @@ async fn run_bridged(
                         if let Some(dir) = &task.origin_dir {
                             *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                         }
+                        if let Some(sp) = &src_local {
+                            if !was_src_local || req.guard.force_evict_after_read {
+                                let _ = try_evict(ctx.app, sp, &req.src.provider, "출발지").await;
+                            }
+                        }
                         emit_log(
                             ctx.app,
                             format!(
@@ -2833,6 +3189,11 @@ async fn run_bridged(
                         if let Some(dir) = &task.origin_dir {
                             *dir_protected_counts.entry(dir.clone()).or_insert(0) += 1;
                         }
+                        if let Some(sp) = &src_local {
+                            if !was_src_local || req.guard.force_evict_after_read {
+                                let _ = try_evict(ctx.app, sp, &req.src.provider, "출발지").await;
+                            }
+                        }
                     }
                     emit_log(
                         ctx.app,
@@ -2885,8 +3246,9 @@ async fn run_bridged(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    if verify_move {
-        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+    // BUG-7: 무결성 검증 이동이 꺼진 일반 이동에서도 빈 원본 폴더 정리 수행 (보호·건너뜀 폴더는 자동 제외)
+    if req.move_mode {
+        cleanup_empty_source_dirs(ctx, src_ref, &origin_dirs, &dir_protected_counts, report).await;
     }
 
     Ok(())
@@ -3047,19 +3409,29 @@ pub async fn execute_transfer(
             return Err("전송할 파일 또는 폴더가 없습니다.".to_string());
         }
 
-        // P0-3: 빈 폴더 및 새로 생성될 도착 폴더를 먼저 생성·검증
-        ensure_destination_dirs(&ctx, &req, &dir_tasks, &mut report, &mut created_dst_dirs).await?;
+        // P0-3 & BUG-8: 빈 폴더 및 새로 생성될 도착 폴더를 먼저 생성·검증하고 보호 카운트를 run_bridged까지 전달
+        let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
+        ensure_destination_dirs(
+            &ctx,
+            &req,
+            &dir_tasks,
+            &mut dir_protected_counts,
+            &mut report,
+            &mut created_dst_dirs,
+        )
+        .await?;
 
         if tasks.is_empty() {
             if req.move_mode {
-                let mut dir_protected_counts: HashMap<String, usize> = HashMap::new();
-                for dt in &dir_tasks {
-                    if dt.existed_before && dt.is_empty_dir && req.conflict_policy == "skip" {
-                        *dir_protected_counts.entry(dt.src_rel.clone()).or_insert(0) += 1;
-                    }
-                }
                 let src_ref = FsRef::from_endpoint(&req.src);
-                cleanup_empty_source_dirs(&ctx, src_ref, &origin_dirs, &dir_protected_counts).await;
+                cleanup_empty_source_dirs(
+                    &ctx,
+                    src_ref,
+                    &origin_dirs,
+                    &dir_protected_counts,
+                    &mut report,
+                )
+                .await;
             }
             return Ok(());
         }
@@ -3078,6 +3450,7 @@ pub async fn execute_transfer(
             &req,
             tasks,
             origin_dirs,
+            dir_protected_counts,
             common_hash,
             &mut report,
             &mut created_dsts,

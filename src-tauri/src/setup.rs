@@ -594,6 +594,7 @@ pub async fn run_write_test(app: AppHandle, rclone: RcloneClient, ctrl: WizardCo
                 let gate = macos_bridge::wait_until_uploaded(
                     &local_file.to_string_lossy(),
                     Some(dummy_content.len() as i64),
+                    false,
                     &ctrl.cancelled,
                     12.0,
                     25.0,

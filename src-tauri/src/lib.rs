@@ -463,21 +463,82 @@ async fn start_transfer(
             let _ = security::resolve_safe_local_path(root, &clean_dst_dir, true)?;
         }
     }
+    let both_local = req.src.is_local_bridge && req.dst.is_local_bridge;
     for item in &req.items {
-        security::validate_single_name(&item.name)?;
+        let clean_name = security::validate_single_name(&item.name)?;
         let clean_src_rel = security::validate_rel_path(&item.rel_path, false)?;
         if req.src.is_local_bridge {
             if let Some(root) = req.src.local_root.as_deref() {
                 let _ = security::resolve_safe_local_path(root, &clean_src_rel, false)?;
             }
         }
-        let candidate_dst = if clean_dst_dir.is_empty() {
-            item.name.clone()
+        // BUG-1: 동일 드라이브에서 폴더를 자기 자신 또는 자신의 하위 폴더로 복사/이동하는 재귀·유실 차단
+        if item.is_dir
+            && security::is_same_or_descendant_dir(
+                &req.src.fs,
+                &clean_src_rel,
+                &req.dst.fs,
+                &clean_dst_dir,
+                both_local,
+            )
+        {
+            return Err(
+                "폴더를 자기 자신 또는 자신의 하위 폴더로 전송할 수 없습니다. 다른 폴더나 다른 드라이브를 선택해 주세요."
+                    .to_string(),
+            );
+        }
+        let target_name = if req.guard.fix_korean_filenames {
+            filename_fix::fix_segment(&clean_name).fixed
         } else {
-            format!("{clean_dst_dir}/{}", item.name)
+            clean_name.clone()
         };
-        if security::is_same_destination(&req.src.fs, &clean_src_rel, &req.dst.fs, &candidate_dst) {
-            return Err("출발지와 도착지 경로가 동일합니다. 다른 폴더나 다른 드라이브를 선택해 주세요.".to_string());
+        let candidate_dst = if clean_dst_dir.is_empty() {
+            target_name
+        } else {
+            format!("{clean_dst_dir}/{target_name}")
+        };
+        let raw_candidate_dst = if clean_dst_dir.is_empty() {
+            clean_name
+        } else {
+            format!("{clean_dst_dir}/{clean_name}")
+        };
+        // BUG-2: APFS NFD↔NFC·대소문자 미구분·inode 동일 파일 자기 덮어쓰기/자기 삭제 차단
+        if req.conflict_policy != "rename" {
+            let same_logical = security::is_same_destination_ex(
+                &req.src.fs,
+                &clean_src_rel,
+                &req.dst.fs,
+                &candidate_dst,
+                both_local,
+            ) || security::is_same_destination_ex(
+                &req.src.fs,
+                &clean_src_rel,
+                &req.dst.fs,
+                &raw_candidate_dst,
+                both_local,
+            );
+            let same_inode = if both_local {
+                match (req.src.local_root.as_deref(), req.dst.local_root.as_deref()) {
+                    (Some(sr), Some(dr)) => {
+                        match (
+                            security::resolve_safe_local_path(sr, &clean_src_rel, false),
+                            security::resolve_safe_local_path(dr, &candidate_dst, false),
+                        ) {
+                            (Ok(sp), Ok(dp)) => security::is_same_local_file(&sp, &dp),
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if same_logical || same_inode {
+                return Err(
+                    "출발지와 도착지 경로가 동일합니다. 다른 폴더나 다른 드라이브를 선택해 주세요."
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -560,6 +621,27 @@ async fn check_transfer_conflicts(
     }
     let (eff_dst_fs, eff_dst_dir) =
         security::resolve_bridge_rclone_target(&dst.fs, dst.is_local_bridge, &clean_dst_dir);
+
+    // BUG-1: 확인 창을 열기 전에 자기 자신/하위 폴더 전송을 즉시 안내
+    let both_local = src.is_local_bridge && dst.is_local_bridge;
+    for item in &items {
+        if item.is_dir {
+            if let Ok(clean_rel) = security::validate_rel_path(&item.rel_path, false) {
+                if security::is_same_or_descendant_dir(
+                    &src.fs,
+                    &clean_rel,
+                    &dst.fs,
+                    &clean_dst_dir,
+                    both_local,
+                ) {
+                    return Err(
+                        "폴더를 자기 자신 또는 자신의 하위 폴더로 전송할 수 없습니다. 다른 폴더나 다른 드라이브를 선택해 주세요."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
 
     let existing_entries = state
         .rclone
